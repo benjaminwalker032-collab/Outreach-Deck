@@ -1,12 +1,15 @@
 import {
+  FINAL_RESULTS_HEADERS,
   SHEET_MASTER_HEADERS,
   type ActivityLogEntry,
   type FinalReportData,
   type OriginalDataRow,
+  type SheetConfig,
   type WebsiteRow,
 } from '../shared/types.ts';
-import { normalizeWebsiteUrl } from '../shared/urlUtils.ts';
+import { normalizeCountryName } from '../shared/countryUtils.ts';
 import { formatPKTDateTime } from '../shared/timezone.ts';
+import { normalizeWebsiteUrl } from '../shared/urlUtils.ts';
 
 const SHEETS_BASE = 'https://sheets.googleapis.com/v4/spreadsheets';
 
@@ -39,6 +42,11 @@ async function sheetsFetch<T>(
       if (parsed.error?.message) msg = parsed.error.message;
     } catch {
       if (errText) msg = errText;
+    }
+    if (res.status === 401) {
+      msg = 'Google session expired or unauthorized. Click "Sign in with Google" to reconnect.';
+    } else if (res.status === 403 && msg.toLowerCase().includes('permission')) {
+      msg = 'Permission denied for this Google Sheet. Make sure your signed-in Google account has edit access and Sheets permission was granted.';
     }
     throw new Error(msg);
   }
@@ -105,13 +113,14 @@ export async function createOutreachSpreadsheet(
       sheets: [
         { properties: { title: 'Outreach Master' } },
         { properties: { title: 'Original Data' } },
+        { properties: { title: 'Final Results' } },
         { properties: { title: 'Final Report' } },
         { properties: { title: 'Activity Log' } },
       ],
     }),
   });
 
-  // Initialize headers on Outreach Master and Original Data
+  // Initialize headers on Outreach Master, Original Data, and Final Results
   await sheetsFetch(
     token,
     `/${encodeURIComponent(data.spreadsheetId)}/values/${encodeURIComponent("'Outreach Master'!A1")}?valueInputOption=USER_ENTERED`,
@@ -139,6 +148,15 @@ export async function createOutreachSpreadsheet(
           ],
         ],
       }),
+    }
+  );
+
+  await sheetsFetch(
+    token,
+    `/${encodeURIComponent(data.spreadsheetId)}/values/${encodeURIComponent("'Final Results'!A1")}?valueInputOption=USER_ENTERED`,
+    {
+      method: 'PUT',
+      body: JSON.stringify({ values: [Array.from(FINAL_RESULTS_HEADERS)] }),
     }
   );
 
@@ -177,21 +195,31 @@ export async function readSheetColumnA(
   spreadsheetId: string,
   tabName: string
 ): Promise<string[]> {
-  const range = `'${tabName.replace(/'/g, "''")}'!A:A`;
+  const range = `'${tabName.replace(/'/g, "''")}'!A:B`;
   const data = await sheetsFetch<{ values?: string[][] }>(
     token,
     `/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(range)}`
   );
 
   const values = data.values || [];
+  if (values.length === 0) return [];
+
+  // If this tab is formatted like Outreach Master (Col A = No., Col B = Website URL), read Col B
+  const firstColA = (values[0]?.[0] || '').trim().toLowerCase();
+  const firstColB = (values[0]?.[1] || '').trim().toLowerCase();
+  const isMasterLayout =
+    (firstColA === 'no.' || firstColA === 'no') &&
+    ['website url', 'url', 'website', 'original input'].includes(firstColB);
+
+  const colIndex = isMasterLayout ? 1 : 0;
   const urls: string[] = [];
   for (let i = 0; i < values.length; i++) {
-    const cell = (values[i]?.[0] || '').trim();
+    const cell = (values[i]?.[colIndex] || '').trim();
     if (!cell) continue;
     // Skip common header row strings
     if (
       i === 0 &&
-      ['url', 'website', 'website url', 'domain', 'site', 'sitio web'].includes(
+      ['url', 'website', 'website url', 'domain', 'site', 'sitio web', 'original input'].includes(
         cell.toLowerCase()
       )
     ) {
@@ -260,6 +288,116 @@ export async function appendOriginalDataRows(
   );
 }
 
+export async function ensureFinalResultsTab(
+  token: string,
+  spreadsheetId: string,
+  finalResultsTabName = 'Final Results'
+): Promise<void> {
+  await ensureTabExists(token, spreadsheetId, finalResultsTabName);
+  const quotedTab = `'${finalResultsTabName.replace(/'/g, "''")}'`;
+  const existing = await sheetsFetch<{ values?: string[][] }>(
+    token,
+    `/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(`${quotedTab}!A1:F1`)}`
+  );
+
+  const firstRow = existing.values?.[0] || [];
+  const hasHeaders = firstRow.some((cell) => Boolean((cell || '').trim()));
+  if (!hasHeaders) {
+    await sheetsFetch(
+      token,
+      `/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(`${quotedTab}!A1`)}?valueInputOption=USER_ENTERED`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({ values: [Array.from(FINAL_RESULTS_HEADERS)] }),
+      }
+    );
+  }
+}
+
+export async function upsertFinalResultsToSheet(
+  token: string,
+  spreadsheetId: string,
+  finalResultsTabName: string,
+  rows: WebsiteRow[]
+): Promise<{ updatedCount: number; appendedCount: number }> {
+  const tabName = (finalResultsTabName || 'Final Results').trim() || 'Final Results';
+  await ensureFinalResultsTab(token, spreadsheetId, tabName);
+  const quotedTab = `'${tabName.replace(/'/g, "''")}'`;
+
+  const existing = await sheetsFetch<{ values?: string[][] }>(
+    token,
+    `/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(`${quotedTab}!A:F`)}`
+  );
+
+  const existingValues = existing.values || [];
+  const domainRowMap = new Map<string, number>();
+
+  for (let i = 1; i < existingValues.length; i++) {
+    const domain = (existingValues[i]?.[1] || '').trim().toLowerCase();
+    if (domain && !domainRowMap.has(domain)) {
+      domainRowMap.set(domain, i + 1); // 1-based sheet row index
+    }
+  }
+
+  const updates: Array<{ range: string; values: Array<Array<string>> }> = [];
+  const appends: Array<Array<string>> = [];
+
+  for (const row of rows) {
+    const domainKey = (row.domainName || '').trim().toLowerCase();
+    if (!domainKey) continue;
+
+    const rowValues: Array<string> = [
+      row.websiteUrl || '',
+      row.domainName,
+      normalizeCountryName(row.country),
+      row.quotedPrice || '',
+      row.finalPrice || '',
+      row.category || 'Unknown',
+    ];
+
+    const existingRowNum = domainRowMap.get(domainKey);
+    if (existingRowNum && existingRowNum > 1) {
+      updates.push({
+        range: `${quotedTab}!A${existingRowNum}:F${existingRowNum}`,
+        values: [rowValues],
+      });
+    } else if (!domainRowMap.has(domainKey)) {
+      domainRowMap.set(domainKey, -1);
+      appends.push(rowValues);
+    }
+  }
+
+  if (updates.length > 0) {
+    await sheetsFetch(
+      token,
+      `/${encodeURIComponent(spreadsheetId)}/values:batchUpdate`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          valueInputOption: 'USER_ENTERED',
+          data: updates,
+        }),
+      }
+    );
+  }
+
+  if (appends.length > 0) {
+    await sheetsFetch(
+      token,
+      `/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(`${quotedTab}!A:F`)}:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ values: appends }),
+      }
+    );
+  }
+
+  return {
+    updatedCount: updates.length,
+    appendedCount: appends.length,
+  };
+}
+
 export async function readMasterRows(
   token: string,
   spreadsheetId: string,
@@ -269,7 +407,7 @@ export async function readMasterRows(
   const quotedTab = `'${workingTabName.replace(/'/g, "''")}'`;
   const data = await sheetsFetch<{ values?: string[][] }>(
     token,
-    `/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(`${quotedTab}!A:T`)}`
+    `/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(`${quotedTab}!A:AD`)}`
   );
 
   const values = data.values || [];
@@ -294,6 +432,13 @@ export async function readMasterRows(
             remarks: 'Imported from Google Sheet',
             replyStatus: 'No Reply',
             quotedPrice: '',
+            finalPrice: '',
+            negotiationStage: 'None',
+            negotiationOffer: '',
+            negotiationStage2Offer: '',
+            publisherCounteroffer: '',
+            negotiationResponse: '',
+            negotiationOutcome: 'In Progress',
             termsOffered: '',
             nextFollowUpDate: '',
             fitScore: 'Unscored',
@@ -334,7 +479,7 @@ export async function readMasterRows(
       no: Number(r[colIdx(['no.', 'no'], 0)]) || rows.length + 1,
       websiteUrl: norm.valid ? norm.websiteUrl : rawUrl,
       domainName: domain,
-      country: r[colIdx(['country'], 3)] || 'Unknown',
+      country: normalizeCountryName(r[colIdx(['country'], 3)]),
       category: r[colIdx(['category'], 4)] || 'Unknown',
       contactEmail: r[colIdx(['contact email', 'email'], 5)] || '',
       researchStatus:
@@ -349,6 +494,22 @@ export async function readMasterRows(
         (r[colIdx(['reply status'], 10)] as WebsiteRow['replyStatus']) ||
         'No Reply',
       quotedPrice: r[colIdx(['quoted price'], 11)] || '',
+      finalPrice: r[colIdx(['final price'], 20)] || '',
+      negotiationStage:
+        (r[colIdx(['negotiation stage'], 21)] as WebsiteRow['negotiationStage']) ||
+        'None',
+      negotiationOffer:
+        r[colIdx(['stage 1 offer (20%)', 'initial offer (20%)', 'negotiation offer'], 22)] ||
+        '',
+      negotiationStage2Offer: r[colIdx(['stage 2 offer (35%)'], 23)] || '',
+      publisherCounteroffer: r[colIdx(['publisher counteroffer'], 24)] || '',
+      negotiationResponse: r[colIdx(['negotiation response'], 25)] || '',
+      negotiationOutcome:
+        (r[colIdx(['negotiation status'], 26)] as WebsiteRow['negotiationOutcome']) ||
+        'In Progress',
+      negotiationStage3Rate: r[colIdx(['stage 3 quoted rate'], 27)] || '',
+      paymentMethod: r[colIdx(['payment & backlink terms'], 28)] || '',
+      dealConfirmedAtPKT: r[colIdx(['deal confirmed date'], 29)] || '',
       termsOffered: r[colIdx(['terms offered'], 12)] || '',
       nextFollowUpDate: r[colIdx(['next follow-up date'], 13)] || '',
       fitScore:
@@ -377,46 +538,129 @@ export async function syncMasterRowsToSheet(
   await ensureTabExists(token, spreadsheetId, workingTabName);
   const quotedTab = `'${workingTabName.replace(/'/g, "''")}'`;
 
-  await sheetsFetch(
+  const existing = await sheetsFetch<{ values?: string[][] }>(
     token,
-    `/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(`${quotedTab}!A:T`)}:clear`,
-    { method: 'POST', body: JSON.stringify({}) }
+    `/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(`${quotedTab}!A:AD`)}`
   );
 
-  const values = [
-    Array.from(SHEET_MASTER_HEADERS),
-    ...rows.map((row, idx) => [
-      idx + 1,
-      row.websiteUrl,
-      row.domainName,
-      row.country || 'Unknown',
-      row.category || 'Unknown',
-      row.contactEmail || '',
-      row.researchStatus,
-      row.emailSentDate || '',
-      row.emailStatus,
-      row.remarks || '',
-      row.replyStatus,
-      row.quotedPrice || '',
-      row.termsOffered || '',
-      row.nextFollowUpDate || '',
-      row.fitScore,
-      row.secondaryEmails || '',
-      row.language,
-      row.gmailThreadId || '',
-      row.followUpCount || 0,
-      row.senderAccount || '',
-    ]),
-  ];
+  const existingValues = existing.values || [];
+  const firstRow = existingValues[0] || [];
+  const hasHeaders = firstRow.some((cell) => Boolean((cell || '').trim()));
+  if (!hasHeaders) {
+    await sheetsFetch(
+      token,
+      `/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(`${quotedTab}!A1`)}?valueInputOption=USER_ENTERED`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({ values: [Array.from(SHEET_MASTER_HEADERS)] }),
+      }
+    );
+  } else {
+    // Ensure latest headers in row 1 without deleting any data rows
+    await sheetsFetch(
+      token,
+      `/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(`${quotedTab}!A1:AD1`)}?valueInputOption=USER_ENTERED`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({ values: [Array.from(SHEET_MASTER_HEADERS)] }),
+      }
+    );
+  }
 
-  await sheetsFetch(
-    token,
-    `/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(`${quotedTab}!A1`)}?valueInputOption=USER_ENTERED`,
-    {
-      method: 'PUT',
-      body: JSON.stringify({ values }),
+  // Non-destructive upsert by Domain Name (Col C / index 2) so completed/archived records are NEVER deleted
+  const domainRowMap = new Map<string, { rowNum: number; existingRow: string[] }>();
+  for (let i = 1; i < existingValues.length; i++) {
+    const r = existingValues[i] || [];
+    const domain = (r[2] || '').trim().toLowerCase();
+    if (domain && !domainRowMap.has(domain)) {
+      domainRowMap.set(domain, { rowNum: i + 1, existingRow: r });
     }
-  );
+  }
+
+  let nextNo = Math.max(1, existingValues.length);
+  const updates: Array<{ range: string; values: Array<Array<string | number>> }> = [];
+  const appends: Array<Array<string | number>> = [];
+
+  for (const row of rows) {
+    const domainKey = (row.domainName || '').trim().toLowerCase();
+    if (!domainKey) continue;
+
+    const matched = domainRowMap.get(domainKey);
+    const prev = matched?.existingRow || [];
+    const pick = (val: string | number | undefined, colIdx: number, fallback: string | number = '') => {
+      const s = val !== undefined && val !== null ? String(val) : '';
+      if (s.trim()) return val!;
+      return prev[colIdx] || fallback;
+    };
+
+    const rowValues: Array<string | number> = [
+      matched ? Number(prev[0]) || row.no : nextNo++,
+      pick(row.websiteUrl, 1),
+      row.domainName,
+      normalizeCountryName(String(pick(row.country, 3, 'Unknown'))),
+      pick(row.category, 4, 'Unknown'),
+      pick(row.contactEmail, 5),
+      row.researchStatus,
+      pick(row.emailSentDate, 7),
+      row.emailStatus,
+      pick(row.remarks, 9),
+      row.replyStatus,
+      pick(row.quotedPrice, 11),
+      pick(row.termsOffered, 12),
+      pick(row.nextFollowUpDate, 13),
+      row.fitScore,
+      pick(row.secondaryEmails, 15),
+      row.language,
+      pick(row.gmailThreadId, 17),
+      Math.max(row.followUpCount || 0, Number(prev[18]) || 0),
+      pick(row.senderAccount, 19),
+      pick(row.finalPrice, 20),
+      row.negotiationStage || (prev[21] as WebsiteRow['negotiationStage']) || 'None',
+      pick(row.negotiationOffer, 22),
+      pick(row.negotiationStage2Offer, 23),
+      pick(row.publisherCounteroffer, 24),
+      pick(row.negotiationResponse, 25),
+      row.negotiationOutcome || (prev[26] as WebsiteRow['negotiationOutcome']) || 'In Progress',
+      pick(row.negotiationStage3Rate, 27),
+      pick([row.paymentMethod, row.backlinkTerms].filter(Boolean).join(' · '), 28),
+      pick(row.dealConfirmedAtPKT, 29),
+    ];
+
+    if (matched) {
+      updates.push({
+        range: `${quotedTab}!A${matched.rowNum}:AD${matched.rowNum}`,
+        values: [rowValues],
+      });
+    } else {
+      domainRowMap.set(domainKey, { rowNum: -1, existingRow: [] });
+      appends.push(rowValues);
+    }
+  }
+
+  if (updates.length > 0) {
+    await sheetsFetch(
+      token,
+      `/${encodeURIComponent(spreadsheetId)}/values:batchUpdate`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          valueInputOption: 'USER_ENTERED',
+          data: updates,
+        }),
+      }
+    );
+  }
+
+  if (appends.length > 0) {
+    await sheetsFetch(
+      token,
+      `/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(`${quotedTab}!A:AD`)}:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ values: appends }),
+      }
+    );
+  }
 
   return formatPKTDateTime(new Date());
 }
@@ -446,6 +690,7 @@ export async function writeFinalReportTab(
     ['Research', 'Researched', report.research.researched],
     ['Research', 'Accessible Sites', report.research.accessible],
     ['Research', 'Inaccessible Sites', report.research.inaccessible],
+    ['Research', 'Failed Research', report.research.failed],
     ['Research', 'Pending Research', report.research.pending],
     ['', '', ''],
     ['Collection', 'Sites with Confirmed Country', report.collection.countriesIdentifiedCount],
@@ -533,4 +778,84 @@ export async function appendActivityLogToSheet(
       }),
     }
   );
+}
+
+export async function verifyAndArchiveDealInSpreadsheet(
+  token: string,
+  spreadsheetId: string,
+  sheetConfig: SheetConfig,
+  site: WebsiteRow,
+  allActiveSites: WebsiteRow[]
+): Promise<{ verified: boolean; error?: string }> {
+  try {
+    const finalResultsTab = sheetConfig.finalResultsTabName || 'Final Results';
+    const workingTab = sheetConfig.workingTabName || 'Outreach Master';
+
+    const archivedSite: WebsiteRow = {
+      ...site,
+      negotiationStage: 'Spreadsheet Archived',
+      negotiationOutcome: 'Spreadsheet Archived',
+      dealStatus: 'Spreadsheet Archived',
+    };
+
+    // 1. Save confirmed deal into Final Results and Outreach Master
+    await upsertFinalResultsToSheet(token, spreadsheetId, finalResultsTab, [
+      archivedSite,
+    ]);
+    await syncMasterRowsToSheet(
+      token,
+      spreadsheetId,
+      workingTab,
+      allActiveSites.map((s) => (s.id === site.id ? archivedSite : s))
+    );
+
+    // 2. Read back Final Results and Outreach Master to verify agreed price & deal record exist
+    const quotedResultsTab = `'${finalResultsTab.replace(/'/g, "''")}'`;
+    const quotedWorkingTab = `'${workingTab.replace(/'/g, "''")}'`;
+
+    const [resultsRead, masterRead] = await Promise.all([
+      sheetsFetch<{ values?: string[][] }>(
+        token,
+        `/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(`${quotedResultsTab}!A:F`)}`
+      ),
+      sheetsFetch<{ values?: string[][] }>(
+        token,
+        `/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(`${quotedWorkingTab}!A:AD`)}`
+      ),
+    ]);
+
+    const domainKey = site.domainName.trim().toLowerCase();
+
+    const resRows = resultsRead.values || [];
+    const resMatch = resRows
+      .slice(1)
+      .find((r) => (r[1] || '').trim().toLowerCase() === domainKey);
+    if (!resMatch || !(resMatch[4] || '').trim()) {
+      return {
+        verified: false,
+        error: `Verification failed: Final Price missing in "${finalResultsTab}" for ${site.domainName}.`,
+      };
+    }
+
+    const masterRows = masterRead.values || [];
+    const masterMatch = masterRows
+      .slice(1)
+      .find((r) => (r[2] || '').trim().toLowerCase() === domainKey);
+    if (!masterMatch || !(masterMatch[20] || '').trim()) {
+      return {
+        verified: false,
+        error: `Verification failed: Final Price missing in "${workingTab}" for ${site.domainName}.`,
+      };
+    }
+
+    return { verified: true };
+  } catch (err) {
+    return {
+      verified: false,
+      error:
+        err instanceof Error
+          ? err.message
+          : 'Spreadsheet verification error while archiving deal.',
+    };
+  }
 }

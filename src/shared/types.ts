@@ -1,6 +1,7 @@
 export type ResearchStatus =
   | 'Pending'
   | 'Researched'
+  | 'Failed'
   | 'Website Inaccessible'
   | 'Needs Manual Research';
 
@@ -23,6 +24,79 @@ export type FitScore = 'High-Fit' | 'Medium-Fit' | 'Low-Fit' | 'Unscored';
 
 export type SiteLanguage = 'es' | 'en' | 'other';
 
+export type NegotiationStage =
+  | 'None'
+  | 'Initial Contact Sent'
+  | 'Stage 1 — Initial Offer Queued'
+  | 'Stage 1 — Offer Sent (20%)'
+  | 'Stage 1 — Offer Sent'
+  | 'Stage 1 — Initial Offer Sent (20%)'
+  | 'Stage 1 Sent'
+  | 'Stage 1 — Response Received'
+  | 'Awaiting Publisher Response'
+  | 'Counteroffer Received'
+  | 'Stage 2 — Second Offer Queued'
+  | 'Stage 2 — Offer Sent (35%)'
+  | 'Stage 2 — Second Offer Sent (35%)'
+  | 'Stage 2 Sent'
+  | 'Stage 3 — Best Rate Queued'
+  | 'Stage 3 — Best Rate Requested'
+  | 'Stage 3 Sent'
+  | 'Deal Confirmation Queued'
+  | 'Deal Confirmed'
+  | 'Spreadsheet Archived'
+  | 'Negotiation Rejected'
+  | 'Manual Review Required'
+  | 'Accepted'
+  | 'Open for Stage 3'
+  | 'Awaiting Final Approval'
+  | 'Negotiation Completed'
+  | 'Not Completed'
+  | 'Finalized';
+
+export type NegotiationOutcome =
+  | 'In Progress'
+  | 'Initial Contact Sent'
+  | 'Awaiting Publisher Response'
+  | 'Stage 1 Sent'
+  | 'Stage 2 Sent'
+  | 'Stage 3 Sent'
+  | 'Counteroffer Received'
+  | 'Deal Confirmed'
+  | 'Spreadsheet Archived'
+  | 'Negotiation Rejected'
+  | 'Manual Review Required'
+  | 'Accepted'
+  | 'Open for Stage 3'
+  | 'Negotiation Completed'
+  | 'Not Completed';
+
+export type EmailHistoryDirection = 'Outgoing' | 'Incoming';
+
+export type EmailHistoryStageLabel =
+  | 'Initial Contact'
+  | 'Follow-Up #1'
+  | 'Follow-Up #2'
+  | 'Stage 1 (20%)'
+  | 'Stage 2 (35%)'
+  | 'Stage 3 (Best Rate)'
+  | 'Deal Confirmation'
+  | 'Publisher Reply';
+
+export interface EmailHistoryEntry {
+  id: string;
+  direction: EmailHistoryDirection;
+  stageLabel: EmailHistoryStageLabel;
+  fromEmail: string;
+  toEmail: string;
+  subject: string;
+  body: string;
+  timestampPKT: string;
+  threadId: string;
+  extractedPrice?: string;
+  statusSnapshot?: string;
+}
+
 export interface WebsiteRow {
   id: string;
   no: number;
@@ -38,6 +112,34 @@ export interface WebsiteRow {
   remarks: string;
   replyStatus: ReplyStatus;
   quotedPrice: string;
+  finalPrice: string;
+  negotiationStage?: NegotiationStage;
+  negotiationOffer?: string;
+  negotiationStage2Offer?: string;
+  negotiationStage3Rate?: string;
+  publisherCounteroffer?: string;
+  negotiationResponse?: string;
+  negotiationOutcome?: NegotiationOutcome;
+  negotiationSentAtPKT?: string;
+  negotiationStage2SentAtPKT?: string;
+  negotiationStage3SentAtPKT?: string;
+  paymentMethod?: string;
+  backlinkTerms?: string;
+  dealConfirmedAtPKT?: string;
+  originalEmailSubject?: string;
+  initialEmailBody?: string;
+  stage1EmailBody?: string;
+  stage2EmailBody?: string;
+  stage3EmailBody?: string;
+  dealConfirmationEmailBody?: string;
+  dealConfirmationSentAtPKT?: string;
+  publisherResponsesHistory?: string[];
+  publisherCounteroffersHistory?: string[];
+  emailHistory?: EmailHistoryEntry[];
+  dealStatus?: string;
+  spreadsheetVerifiedAtPKT?: string;
+  spreadsheetSyncError?: string;
+  lastIncomingMessageId?: string;
   termsOffered: string;
   nextFollowUpDate: string;
   fitScore: FitScore;
@@ -73,6 +175,11 @@ export interface OutreachDraft {
   body: string;
   isFollowUp: boolean;
   followUpNumber: number;
+  isNegotiation?: boolean;
+  /** 1 = Stage 1 (20%), 2 = Stage 2 (35%), 3 = Stage 3 (Best Rate), 4 = Deal Confirmation */
+  negotiationStage?: number;
+  negotiationOffer?: string;
+  dealPrice?: string;
   threadId?: string;
   approvalStatus: 'Pending Approval' | 'Approved' | 'Skipped' | 'Sent' | 'Failed';
   scheduledForPKT?: string;
@@ -93,8 +200,14 @@ export interface ActivityLogEntry {
     | 'Email Failed'
     | 'Email Skipped'
     | 'Reply Synced'
+    | 'Negotiation Queued'
+    | 'Negotiation Sent'
+    | 'Negotiation Reply'
+    | 'Deal Confirmed'
+    | 'Deal Archived'
     | 'Mode Changed'
     | 'Report Written'
+    | 'Final Results Saved'
     | 'Compliance Pause';
   domainName: string;
   actor: string;
@@ -129,6 +242,7 @@ export interface SheetConfig {
   workingTabName: string;
   originalDataTabName: string;
   finalReportTabName: string;
+  finalResultsTabName: string;
   activityLogTabName: string;
   lastSyncedPKT: string;
 }
@@ -142,9 +256,12 @@ export interface OutreachSettings {
   dailyEmailLimit: number;
   minDelayMinutes: number;
   maxDelayMinutes: number;
-  supervisedTestMode: boolean;
-  supervisedBatchSize: number;
   requireFollowUpApproval: boolean;
+  autoNegotiateStage1: boolean;
+  autoNegotiateStage2: boolean;
+  autoNegotiateStage3: boolean;
+  autoDealConfirmation: boolean;
+  maxNegotiationBudgetPercent: number;
   bounceRateThresholdPercent: number;
   outreachPaused: boolean;
   pauseReason: string;
@@ -164,6 +281,7 @@ export interface FinalReportData {
     researched: number;
     accessible: number;
     inaccessible: number;
+    failed: number;
     pending: number;
   };
   collection: {
@@ -217,4 +335,23 @@ export const SHEET_MASTER_HEADERS = [
   'Gmail Thread ID',
   'Follow-Up Count',
   'Sender Account',
+  'Final Price',
+  'Negotiation Stage',
+  'Stage 1 Offer (20%)',
+  'Stage 2 Offer (35%)',
+  'Publisher Counteroffer',
+  'Negotiation Response',
+  'Negotiation Status',
+  'Stage 3 Quoted Rate',
+  'Payment & Backlink Terms',
+  'Deal Confirmed Date',
+] as const;
+
+export const FINAL_RESULTS_HEADERS = [
+  'Website URL',
+  'Domain Name',
+  'Country',
+  'Quoted Price',
+  'Final Price',
+  'Category',
 ] as const;

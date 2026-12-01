@@ -98,8 +98,10 @@ export const FinalReportView: React.FC<FinalReportViewProps> = ({
               <span className="font-mono-tabular font-semibold">{report.research.accessible}</span>
             </div>
             <div className="flex justify-between px-6 py-3">
-              <span className="text-slate-600">Website Inaccessible</span>
-              <span className="font-mono-tabular font-semibold text-rose-700">{report.research.inaccessible}</span>
+              <span className="text-slate-600">Website Inaccessible / Failed</span>
+              <span className="font-mono-tabular font-semibold text-rose-700">
+                {report.research.inaccessible} / {report.research.failed}
+              </span>
             </div>
           </div>
         </div>

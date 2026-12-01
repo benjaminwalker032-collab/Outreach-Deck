@@ -27,12 +27,6 @@ app.get('/api/health', (_req, res) => {
 
 app.post('/api/research/site', async (req, res) => {
   try {
-    const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader.startsWith('Bearer ')) {
-      res.status(401).json({ error: 'Google sign-in is required to run site research.' });
-      return;
-    }
-
     const url = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
     if (!url || url.length > 500) {
       res.status(400).json({ error: 'A valid website URL (max 500 chars) is required.' });
@@ -59,6 +53,17 @@ app.post('/api/replies/classify', async (req, res) => {
     const fromEmail = typeof req.body?.fromEmail === 'string' ? req.body.fromEmail : '';
     const subject = typeof req.body?.subject === 'string' ? req.body.subject : '';
     const bodyText = typeof req.body?.bodyText === 'string' ? req.body.bodyText : '';
+    const rawCtx = req.body?.negotiationContext;
+    const negotiationContext =
+      rawCtx &&
+      typeof rawCtx === 'object' &&
+      (rawCtx.stage === 1 || rawCtx.stage === 2 || rawCtx.stage === 3)
+        ? {
+            stage: rawCtx.stage as 1 | 2 | 3,
+            quotedPrice: typeof rawCtx.quotedPrice === 'string' ? rawCtx.quotedPrice : '',
+            offerSent: typeof rawCtx.offerSent === 'string' ? rawCtx.offerSent : '',
+          }
+        : undefined;
 
     if (!bodyText && !subject) {
       res.status(400).json({ error: 'Reply subject or bodyText is required.' });
@@ -70,6 +75,7 @@ app.post('/api/replies/classify', async (req, res) => {
       fromEmail,
       subject,
       bodyText,
+      negotiationContext,
     });
     res.json(result);
   } catch (err) {

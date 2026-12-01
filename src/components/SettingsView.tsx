@@ -11,7 +11,6 @@ interface SettingsViewProps {
   onUpdateSheetConfig: (patch: Partial<SheetConfig>) => void;
   onSignIn: () => void;
   onSignOut: () => void;
-  onToggleMode: (enableFull: boolean) => void;
   onOpenImport: () => void;
 }
 
@@ -24,7 +23,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onUpdateSheetConfig,
   onSignIn,
   onSignOut,
-  onToggleMode,
   onOpenImport,
 }) => {
   return (
@@ -108,41 +106,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </div>
       </div>
 
-      {/* Mode & Safety */}
+      {/* Daily Limits & Safety */}
       <div className="rounded-lg border border-slate-200 bg-white p-6">
         <h2 className="text-base font-semibold text-slate-900">
-          Outreach Mode & Daily Limits
+          Daily Limits & Safety Controls
         </h2>
         <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
-          <div>
-            <label className="block text-xs font-medium text-slate-700">
-              Operation Mode
-            </label>
-            <div className="mt-1.5 flex gap-2">
-              <button
-                type="button"
-                onClick={() => onToggleMode(false)}
-                className={`rounded-md px-3 py-1.5 text-xs font-medium whitespace-nowrap ${
-                  settings.supervisedTestMode
-                    ? 'bg-slate-900 text-white'
-                    : 'border border-slate-200 bg-white text-slate-700'
-                }`}
-              >
-                Supervised Test (5 Sites)
-              </button>
-              <button
-                type="button"
-                onClick={() => onToggleMode(true)}
-                className={`rounded-md px-3 py-1.5 text-xs font-medium whitespace-nowrap ${
-                  !settings.supervisedTestMode
-                    ? 'bg-blue-700 text-white'
-                    : 'border border-slate-200 bg-white text-slate-700'
-                }`}
-              >
-                Full Automation
-              </button>
-            </div>
-          </div>
 
           <div>
             <label className="block text-xs font-medium text-slate-700">
@@ -270,6 +239,27 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               className="mt-1 w-full rounded-md border border-slate-200 px-3 py-1.5 text-sm"
             />
           </div>
+
+          <div>
+            <label className="block text-xs font-medium text-slate-700">
+              Max Reasonable Rate vs Original Quote (%)
+            </label>
+            <input
+              type="number"
+              min={20}
+              max={100}
+              value={settings.maxNegotiationBudgetPercent}
+              onChange={(e) =>
+                onUpdateSettings({
+                  maxNegotiationBudgetPercent: Math.max(
+                    20,
+                    Math.min(100, Number(e.target.value) || 60)
+                  ),
+                })
+              }
+              className="mt-1 w-full rounded-md border border-slate-200 px-3 py-1.5 font-mono-tabular text-sm"
+            />
+          </div>
         </div>
 
         <div className="mt-5 flex flex-wrap gap-6 border-t border-slate-100 pt-4 text-xs text-slate-700">
@@ -294,6 +284,50 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               className="h-4 w-4 rounded border-slate-300 text-blue-700"
             />
             Require manual approval before sending follow-ups (max 2)
+          </label>
+          <label className="flex items-center gap-2">
+            <input
+              type="checkbox"
+              checked={settings.autoNegotiateStage1}
+              onChange={(e) =>
+                onUpdateSettings({ autoNegotiateStage1: e.target.checked })
+              }
+              className="h-4 w-4 rounded border-slate-300 text-blue-700"
+            />
+            Automatically send Stage 1 negotiation offer (20% of quoted price) on reply sync
+          </label>
+          <label className="flex items-center gap-2">
+            <input
+              type="checkbox"
+              checked={settings.autoNegotiateStage2}
+              onChange={(e) =>
+                onUpdateSettings({ autoNegotiateStage2: e.target.checked })
+              }
+              className="h-4 w-4 rounded border-slate-300 text-blue-700"
+            />
+            Automatically send Stage 2 negotiation offer (35% of original quote) when Stage 1 is rejected or countered
+          </label>
+          <label className="flex items-center gap-2">
+            <input
+              type="checkbox"
+              checked={settings.autoNegotiateStage3}
+              onChange={(e) =>
+                onUpdateSettings({ autoNegotiateStage3: e.target.checked })
+              }
+              className="h-4 w-4 rounded border-slate-300 text-blue-700"
+            />
+            Automatically request Stage 3 best discounted rate when Stage 2 is rejected or countered
+          </label>
+          <label className="flex items-center gap-2">
+            <input
+              type="checkbox"
+              checked={settings.autoDealConfirmation}
+              onChange={(e) =>
+                onUpdateSettings({ autoDealConfirmation: e.target.checked })
+              }
+              className="h-4 w-4 rounded border-slate-300 text-blue-700"
+            />
+            Automatically send Deal Confirmation reply when publisher accepts Stage 1 or Stage 2 offer
           </label>
           {settings.outreachPaused && (
             <button
@@ -329,7 +363,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </button>
         </div>
 
-        <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+        <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-5">
           <div>
             <label className="block text-xs font-medium text-slate-700">
               Working Master Tab
@@ -352,6 +386,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               value={sheetConfig.originalDataTabName}
               onChange={(e) =>
                 onUpdateSheetConfig({ originalDataTabName: e.target.value })
+              }
+              className="mt-1 w-full rounded-md border border-slate-200 px-3 py-1.5 text-sm"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-700">
+              Final Results Tab (Preserved)
+            </label>
+            <input
+              type="text"
+              value={sheetConfig.finalResultsTabName}
+              onChange={(e) =>
+                onUpdateSheetConfig({ finalResultsTabName: e.target.value })
               }
               className="mt-1 w-full rounded-md border border-slate-200 px-3 py-1.5 text-sm"
             />

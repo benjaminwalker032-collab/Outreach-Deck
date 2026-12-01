@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { FileSpreadsheet, Link2, Plus, Upload, X } from 'lucide-react';
 import {
   createOutreachSpreadsheet,
@@ -14,9 +14,9 @@ interface ImportSheetModalProps {
   accessToken: string | null;
   sheetConfig: SheetConfig;
   onClose: () => void;
-  onSheetConnected: (meta: SpreadsheetMetadata, workingTab: string, sourceTab: string) => void;
+  onSheetConnected: (meta: SpreadsheetMetadata, workingTab: string, sourceTab: string) => Promise<void>;
   onImportUrls: (urls: string[], sourceLabel: string) => Promise<void>;
-  onRequireSignIn: () => void;
+  onRequireSignIn: () => Promise<void>;
 }
 
 export const ImportSheetModal: React.FC<ImportSheetModalProps> = ({
@@ -41,6 +41,12 @@ export const ImportSheetModal: React.FC<ImportSheetModalProps> = ({
   const [statusMsg, setStatusMsg] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
 
+  useEffect(() => {
+    if (open && sheetConfig.spreadsheetId && !sheetInput) {
+      setSheetInput(sheetConfig.spreadsheetId);
+    }
+  }, [open, sheetConfig.spreadsheetId, sheetInput]);
+
   if (!open) return null;
 
   const handleLoadMetadata = async () => {
@@ -54,13 +60,23 @@ export const ImportSheetModal: React.FC<ImportSheetModalProps> = ({
     try {
       const loaded = await fetchSpreadsheetMetadata(accessToken, sheetInput);
       setMeta(loaded);
-      const firstTab = loaded.tabs[0]?.title || 'Sheet1';
+      const nonMasterTab = loaded.tabs.find((t) => {
+        const lower = t.title.toLowerCase();
+        return (
+          !lower.includes('master') &&
+          !lower.includes('report') &&
+          !lower.includes('final results') &&
+          !lower.includes('original data') &&
+          !lower.includes('activity')
+        );
+      });
+      const firstTab = nonMasterTab?.title || loaded.tabs[0]?.title || 'Sheet1';
       setSelectedSourceTab(firstTab);
       const masterTab =
         loaded.tabs.find((t) => t.title.toLowerCase().includes('master'))?.title ||
         'Outreach Master';
       setSelectedWorkingTab(masterTab);
-      setStatusMsg(`Connected to "${loaded.title}" (${loaded.tabs.length} tab(s) found).`);
+      setStatusMsg(`Loaded "${loaded.title}" (${loaded.tabs.length} tab(s) found). Choose tabs and connect below.`);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to load spreadsheet.');
     } finally {
@@ -70,7 +86,7 @@ export const ImportSheetModal: React.FC<ImportSheetModalProps> = ({
 
   const handleCreateNewSheet = async () => {
     if (!accessToken) {
-      onRequireSignIn();
+      await onRequireSignIn();
       return;
     }
     setBusy(true);
@@ -82,8 +98,8 @@ export const ImportSheetModal: React.FC<ImportSheetModalProps> = ({
       setSheetInput(created.spreadsheetId);
       setSelectedSourceTab('Outreach Master');
       setSelectedWorkingTab('Outreach Master');
-      onSheetConnected(created, 'Outreach Master', 'Outreach Master');
-      setStatusMsg(`Created new spreadsheet "${created.title}".`);
+      await onSheetConnected(created, 'Outreach Master', 'Outreach Master');
+      setStatusMsg(`Created and connected spreadsheet "${created.title}".`);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to create spreadsheet.');
     } finally {
@@ -91,9 +107,31 @@ export const ImportSheetModal: React.FC<ImportSheetModalProps> = ({
     }
   };
 
+  const handleConnectOnly = async () => {
+    if (!accessToken) {
+      await onRequireSignIn();
+      return;
+    }
+    if (!meta) {
+      setErrorMsg('Load a Google Sheet first.');
+      return;
+    }
+    setBusy(true);
+    setErrorMsg('');
+    try {
+      await onSheetConnected(meta, selectedWorkingTab, selectedSourceTab || selectedWorkingTab);
+      setStatusMsg(`Connected "${meta.title}" (Master tab: ${selectedWorkingTab}).`);
+      onClose();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to connect spreadsheet.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleImportFromSheet = async () => {
     if (!accessToken) {
-      onRequireSignIn();
+      await onRequireSignIn();
       return;
     }
     if (!meta || !selectedSourceTab) {
@@ -103,10 +141,10 @@ export const ImportSheetModal: React.FC<ImportSheetModalProps> = ({
     setBusy(true);
     setErrorMsg('');
     try {
-      onSheetConnected(meta, selectedWorkingTab, selectedSourceTab);
+      await onSheetConnected(meta, selectedWorkingTab, selectedSourceTab);
       const urls = await readSheetColumnA(accessToken, meta.spreadsheetId, selectedSourceTab);
       if (urls.length === 0) {
-        setStatusMsg(`Connected "${meta.title}", no new URLs found in Column A of "${selectedSourceTab}".`);
+        setStatusMsg(`Connected "${meta.title}", no new URLs found in "${selectedSourceTab}".`);
       } else {
         await onImportUrls(urls, `Google Sheet (${selectedSourceTab})`);
         onClose();
@@ -299,7 +337,15 @@ export const ImportSheetModal: React.FC<ImportSheetModalProps> = ({
                       />
                     </div>
                   </div>
-                  <div className="flex justify-end">
+                  <div className="flex flex-wrap justify-end gap-2">
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={handleConnectOnly}
+                      className="rounded-md border border-slate-200 bg-white px-4 py-2 text-sm font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap"
+                    >
+                      Connect Sheet Only
+                    </button>
                     <button
                       type="button"
                       disabled={busy}

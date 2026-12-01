@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
-import { Download, Edit3, ExternalLink, RefreshCw, Search, Upload, X } from 'lucide-react';
+import { Archive, Download, Edit3, ExternalLink, FileSpreadsheet, History, RefreshCw, Search, Trash2, Upload, X } from 'lucide-react';
 import {
+  computeDealStatus,
   computeFinalReport,
   exportOutreachCsv,
   exportOutreachExcel,
@@ -20,9 +21,12 @@ interface WebsitesTableViewProps {
   originalRows: OriginalDataRow[];
   activityLog: ActivityLogEntry[];
   syncingSheet: boolean;
+  savingFinalResults?: boolean;
   onOpenImport: () => void;
   onSyncToSheet: () => void;
+  onSaveFinalResults: () => void;
   onUpdateSite: (siteId: string, patch: Partial<WebsiteRow>) => void;
+  onClearAll: () => void;
 }
 
 export const WebsitesTableView: React.FC<WebsitesTableViewProps> = ({
@@ -30,9 +34,12 @@ export const WebsitesTableView: React.FC<WebsitesTableViewProps> = ({
   originalRows,
   activityLog,
   syncingSheet,
+  savingFinalResults = false,
   onOpenImport,
   onSyncToSheet,
+  onSaveFinalResults,
   onUpdateSite,
+  onClearAll,
 }) => {
   const [search, setSearch] = useState('');
   const [researchFilter, setResearchFilter] = useState<string>('ALL');
@@ -40,32 +47,98 @@ export const WebsitesTableView: React.FC<WebsitesTableViewProps> = ({
   const [replyFilter, setReplyFilter] = useState<string>('ALL');
   const [countryFilter, setCountryFilter] = useState<string>('ALL');
   const [fitFilter, setFitFilter] = useState<string>('ALL');
+  const [sortBy, setSortBy] = useState<'no' | 'domain' | 'fit' | 'price' | 'status'>('no');
   const [editingSite, setEditingSite] = useState<WebsiteRow | null>(null);
+  const [historySite, setHistorySite] = useState<WebsiteRow | null>(null);
   const [showOriginalTab, setShowOriginalTab] = useState(false);
+
+  const isArchivedSite = (s: WebsiteRow) =>
+    s.negotiationStage === 'Spreadsheet Archived' || Boolean(s.spreadsheetVerifiedAtPKT);
+
+  const activeSites = useMemo(
+    () => sites.filter((s) => !isArchivedSite(s)),
+    [sites]
+  );
+
+  const archivedCount = sites.length - activeSites.length;
 
   const uniqueCountries = useMemo(() => {
     const set = new Set<string>();
-    for (const s of sites) {
+    for (const s of activeSites) {
       if (s.country) set.add(s.country);
     }
     return Array.from(set).sort();
-  }, [sites]);
+  }, [activeSites]);
 
   const filteredSites = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return sites.filter((s) => {
+    const terms = search
+      .trim()
+      .toLowerCase()
+      .split(/\s+/)
+      .filter(Boolean);
+
+    const matched = activeSites.filter((s) => {
       if (researchFilter !== 'ALL' && s.researchStatus !== researchFilter) return false;
       if (emailFilter !== 'ALL' && s.emailStatus !== emailFilter) return false;
       if (replyFilter !== 'ALL' && s.replyStatus !== replyFilter) return false;
       if (countryFilter !== 'ALL' && s.country !== countryFilter) return false;
       if (fitFilter !== 'ALL' && s.fitScore !== fitFilter) return false;
-      if (q) {
-        const hay = `${s.domainName} ${s.websiteUrl} ${s.country} ${s.category} ${s.contactEmail} ${s.remarks}`.toLowerCase();
-        if (!hay.includes(q)) return false;
+      if (terms.length > 0) {
+        const hay = [
+          s.domainName,
+          s.websiteUrl,
+          s.country,
+          s.category,
+          s.contactEmail,
+          s.secondaryEmails,
+          s.remarks,
+          s.fitScore,
+          s.language,
+          s.researchStatus,
+          s.emailStatus,
+          s.replyStatus,
+          s.quotedPrice,
+          s.negotiationOffer || '',
+          s.negotiationStage2Offer || '',
+          s.negotiationStage3Rate || '',
+          s.publisherCounteroffer || '',
+          s.negotiationStage || '',
+          s.negotiationOutcome || '',
+          s.negotiationResponse || '',
+          s.paymentMethod || '',
+          s.backlinkTerms || '',
+          s.dealConfirmedAtPKT || '',
+          s.finalPrice,
+          s.termsOffered,
+        ]
+          .join(' ')
+          .toLowerCase();
+        if (!terms.every((t) => hay.includes(t))) return false;
       }
       return true;
     });
-  }, [sites, search, researchFilter, emailFilter, replyFilter, countryFilter, fitFilter]);
+
+    if (sortBy === 'no') return matched;
+
+    const fitRank: Record<string, number> = {
+      'High-Fit': 0,
+      'Medium-Fit': 1,
+      'Low-Fit': 2,
+      Unscored: 3,
+    };
+
+    return [...matched].sort((a, b) => {
+      if (sortBy === 'domain') return a.domainName.localeCompare(b.domainName);
+      if (sortBy === 'fit') return (fitRank[a.fitScore] ?? 9) - (fitRank[b.fitScore] ?? 9);
+      if (sortBy === 'status') return a.researchStatus.localeCompare(b.researchStatus);
+      if (sortBy === 'price') {
+        const numA = Number((a.quotedPrice || '').replace(/[^\d.]/g, '')) || Number.POSITIVE_INFINITY;
+        const numB = Number((b.quotedPrice || '').replace(/[^\d.]/g, '')) || Number.POSITIVE_INFINITY;
+        return numA - numB;
+      }
+      return a.no - b.no;
+    });
+  }, [activeSites, search, researchFilter, emailFilter, replyFilter, countryFilter, fitFilter, sortBy]);
 
   const handleSaveEdit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -79,6 +152,17 @@ export const WebsitesTableView: React.FC<WebsitesTableViewProps> = ({
       emailStatus: editingSite.emailStatus,
       replyStatus: editingSite.replyStatus,
       quotedPrice: editingSite.quotedPrice,
+      finalPrice: editingSite.finalPrice || '',
+      negotiationStage: editingSite.negotiationStage || 'None',
+      negotiationOffer: editingSite.negotiationOffer || '',
+      negotiationStage2Offer: editingSite.negotiationStage2Offer || '',
+      negotiationStage3Rate: editingSite.negotiationStage3Rate || '',
+      publisherCounteroffer: editingSite.publisherCounteroffer || '',
+      negotiationOutcome: editingSite.negotiationOutcome || 'In Progress',
+      negotiationResponse: editingSite.negotiationResponse || '',
+      paymentMethod: editingSite.paymentMethod || '',
+      backlinkTerms: editingSite.backlinkTerms || '',
+      dealConfirmedAtPKT: editingSite.dealConfirmedAtPKT || '',
       termsOffered: editingSite.termsOffered,
       fitScore: editingSite.fitScore,
       remarks: editingSite.remarks,
@@ -100,7 +184,7 @@ export const WebsitesTableView: React.FC<WebsitesTableViewProps> = ({
                 : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
             }`}
           >
-            Outreach Master ({sites.length})
+            Active Outreach ({activeSites.length})
           </button>
           <button
             type="button"
@@ -113,6 +197,15 @@ export const WebsitesTableView: React.FC<WebsitesTableViewProps> = ({
           >
             Original Data ({originalRows.length})
           </button>
+          {archivedCount > 0 && (
+            <span
+              className="inline-flex items-center gap-1 rounded-md bg-emerald-50 px-2.5 py-1 text-[11px] font-medium text-emerald-800 whitespace-nowrap"
+              title="Finalized deals verified & saved permanently in Google Sheets and removed from active view"
+            >
+              <Archive className="h-3 w-3" />
+              {archivedCount} Archived in Sheet
+            </span>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -132,6 +225,15 @@ export const WebsitesTableView: React.FC<WebsitesTableViewProps> = ({
           >
             <RefreshCw className={`h-3.5 w-3.5 ${syncingSheet ? 'animate-spin' : ''}`} />
             {syncingSheet ? 'Syncing...' : 'Sync to Google Sheet'}
+          </button>
+          <button
+            type="button"
+            onClick={onSaveFinalResults}
+            disabled={savingFinalResults || sites.length === 0}
+            className="inline-flex items-center gap-1.5 rounded-md border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-medium text-emerald-800 hover:bg-emerald-100 disabled:opacity-50 whitespace-nowrap"
+          >
+            <FileSpreadsheet className={`h-3.5 w-3.5 ${savingFinalResults ? 'animate-pulse' : ''}`} />
+            {savingFinalResults ? 'Saving...' : 'Save to Final Results'}
           </button>
           <button
             type="button"
@@ -158,22 +260,41 @@ export const WebsitesTableView: React.FC<WebsitesTableViewProps> = ({
             <Download className="h-3.5 w-3.5" />
             Excel (.xlsx)
           </button>
+          <button
+            type="button"
+            onClick={onClearAll}
+            disabled={sites.length === 0 && originalRows.length === 0}
+            className="inline-flex items-center gap-1.5 rounded-md border border-rose-200 bg-white px-3 py-1.5 text-xs font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-50 whitespace-nowrap"
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+            Clear
+          </button>
         </div>
       </div>
 
       {!showOriginalTab ? (
         <>
           {/* Filter Bar */}
-          <div className="grid grid-cols-1 gap-2 rounded-lg border border-slate-200 bg-white p-4 sm:grid-cols-2 lg:grid-cols-6">
+          <div className="grid grid-cols-1 gap-2 rounded-lg border border-slate-200 bg-white p-4 sm:grid-cols-2 lg:grid-cols-7">
             <div className="relative lg:col-span-2">
               <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-slate-400" />
               <input
                 type="text"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
-                placeholder="Search domain, email, category, remarks..."
-                className="w-full rounded-md border border-slate-200 py-1.5 pl-9 pr-3 text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-700 focus:outline-none"
+                placeholder="Search domain, email, country, category, terms..."
+                className="w-full rounded-md border border-slate-200 py-1.5 pl-9 pr-8 text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-700 focus:outline-none"
               />
+              {search && (
+                <button
+                  type="button"
+                  onClick={() => setSearch('')}
+                  className="absolute right-2.5 top-2 text-slate-400 hover:text-slate-700"
+                  aria-label="Clear search"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
             </div>
             <select
               value={researchFilter}
@@ -184,6 +305,7 @@ export const WebsitesTableView: React.FC<WebsitesTableViewProps> = ({
               <option value="ALL">All Research Statuses</option>
               <option value="Pending">Pending</option>
               <option value="Researched">Researched</option>
+              <option value="Failed">Failed</option>
               <option value="Website Inaccessible">Website Inaccessible</option>
               <option value="Needs Manual Research">Needs Manual Research</option>
             </select>
@@ -214,19 +336,19 @@ export const WebsitesTableView: React.FC<WebsitesTableViewProps> = ({
                 </option>
               ))}
             </select>
+            <select
+              value={fitFilter}
+              onChange={(e) => setFitFilter(e.target.value)}
+              aria-label="Filter by fit score"
+              className="rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-800"
+            >
+              <option value="ALL">All Fit Scores</option>
+              <option value="High-Fit">High-Fit</option>
+              <option value="Medium-Fit">Medium-Fit</option>
+              <option value="Low-Fit">Low-Fit</option>
+              <option value="Unscored">Unscored</option>
+            </select>
             <div className="flex gap-2">
-              <select
-                value={fitFilter}
-                onChange={(e) => setFitFilter(e.target.value)}
-                aria-label="Filter by fit score"
-                className="w-full rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-800"
-              >
-                <option value="ALL">All Fit Scores</option>
-                <option value="High-Fit">High-Fit</option>
-                <option value="Medium-Fit">Medium-Fit</option>
-                <option value="Low-Fit">Low-Fit</option>
-                <option value="Unscored">Unscored</option>
-              </select>
               <select
                 value={replyFilter}
                 onChange={(e) => setReplyFilter(e.target.value)}
@@ -239,6 +361,20 @@ export const WebsitesTableView: React.FC<WebsitesTableViewProps> = ({
                 <option value="Replied — Price Quoted">Price Quoted</option>
                 <option value="Replied — Declined">Declined</option>
                 <option value="Bounced">Bounced</option>
+              </select>
+              <select
+                value={sortBy}
+                onChange={(e) =>
+                  setSortBy(e.target.value as 'no' | 'domain' | 'fit' | 'price' | 'status')
+                }
+                aria-label="Sort results"
+                className="w-full rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-800"
+              >
+                <option value="no">Sort: Order</option>
+                <option value="fit">Sort: Fit Score</option>
+                <option value="domain">Sort: Domain</option>
+                <option value="status">Sort: Status</option>
+                <option value="price">Sort: Price</option>
               </select>
             </div>
           </div>
@@ -283,6 +419,12 @@ export const WebsitesTableView: React.FC<WebsitesTableViewProps> = ({
                       <th className="px-3 py-2.5 font-medium">Sent Date (PKT)</th>
                       <th className="px-3 py-2.5 font-medium">Reply Status</th>
                       <th className="px-3 py-2.5 font-medium text-right">Quoted Price</th>
+                      <th className="px-3 py-2.5 font-medium text-right">Stage 1 (20%)</th>
+                      <th className="px-3 py-2.5 font-medium text-right">Stage 2 (35%)</th>
+                      <th className="px-3 py-2.5 font-medium text-right">Stage 3 / Counter</th>
+                      <th className="px-3 py-2.5 font-medium">Negotiation</th>
+                      <th className="px-3 py-2.5 font-medium text-right">Final Price</th>
+                      <th className="px-3 py-2.5 font-medium">Deal Terms</th>
                       <th className="px-3 py-2.5 font-medium">Remarks</th>
                       <th className="px-3 py-2.5 font-medium text-right">Edit</th>
                     </tr>
@@ -332,7 +474,8 @@ export const WebsitesTableView: React.FC<WebsitesTableViewProps> = ({
                             className={`font-medium ${
                               s.researchStatus === 'Researched'
                                 ? 'text-emerald-700'
-                                : s.researchStatus === 'Website Inaccessible'
+                                : s.researchStatus === 'Failed' ||
+                                    s.researchStatus === 'Website Inaccessible'
                                   ? 'text-rose-700'
                                   : s.researchStatus === 'Needs Manual Research'
                                     ? 'text-amber-700'
@@ -378,21 +521,60 @@ export const WebsitesTableView: React.FC<WebsitesTableViewProps> = ({
                         <td className="px-3 py-2.5 text-right font-mono-tabular font-medium text-slate-900">
                           {s.quotedPrice || '—'}
                         </td>
+                        <td className="px-3 py-2.5 text-right font-mono-tabular font-medium text-blue-700">
+                          {s.negotiationOffer || '—'}
+                        </td>
+                        <td className="px-3 py-2.5 text-right font-mono-tabular font-medium text-slate-800">
+                          {s.negotiationStage2Offer || '—'}
+                        </td>
+                        <td className="px-3 py-2.5 text-right font-mono-tabular font-medium text-amber-700">
+                          {s.negotiationStage3Rate || s.publisherCounteroffer || '—'}
+                        </td>
+                        <td className="px-3 py-2.5 text-slate-700 whitespace-nowrap">
+                          {s.emailStatus === 'Sent' || (s.negotiationStage && s.negotiationStage !== 'None')
+                            ? computeDealStatus(s)
+                            : '—'}
+                        </td>
+                        <td className="px-3 py-2.5 text-right font-mono-tabular font-medium text-emerald-700">
+                          {s.finalPrice || '—'}
+                        </td>
+                        <td className="px-3 py-2.5 text-slate-600 whitespace-nowrap">
+                          {s.paymentMethod || s.backlinkTerms
+                            ? [s.backlinkTerms, s.paymentMethod, s.dealConfirmedAtPKT]
+                                .filter(Boolean)
+                                .join(' · ')
+                            : '—'}
+                        </td>
                         <td
                           className="max-w-xs truncate px-3 py-2.5 text-slate-600"
                           title={s.remarks}
                         >
                           {s.remarks || '—'}
                         </td>
-                        <td className="px-3 py-2.5 text-right">
-                          <button
-                            type="button"
-                            onClick={() => setEditingSite({ ...s })}
-                            className="inline-flex items-center gap-1 rounded px-2 py-1 text-slate-600 hover:bg-slate-100 hover:text-slate-900"
-                          >
-                            <Edit3 className="h-3.5 w-3.5" />
-                            Edit
-                          </button>
+                        <td className="px-3 py-2.5 text-right whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1">
+                            {(s.emailStatus === 'Sent' ||
+                              Boolean(s.emailHistory?.length) ||
+                              Boolean(s.initialEmailBody)) && (
+                              <button
+                                type="button"
+                                onClick={() => setHistorySite(s)}
+                                className="inline-flex items-center gap-1 rounded px-2 py-1 text-slate-600 hover:bg-slate-100 hover:text-slate-900"
+                                title="View complete email & negotiation history"
+                              >
+                                <History className="h-3.5 w-3.5" />
+                                History
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => setEditingSite({ ...s, finalPrice: s.finalPrice || '' })}
+                              className="inline-flex items-center gap-1 rounded px-2 py-1 text-slate-600 hover:bg-slate-100 hover:text-slate-900"
+                            >
+                              <Edit3 className="h-3.5 w-3.5" />
+                              Edit
+                            </button>
+                          </div>
                         </td>
                       </tr>
                     ))}
@@ -559,6 +741,7 @@ export const WebsitesTableView: React.FC<WebsitesTableViewProps> = ({
                 >
                   <option value="Pending">Pending</option>
                   <option value="Researched">Researched</option>
+                  <option value="Failed">Failed</option>
                   <option value="Website Inaccessible">Website Inaccessible</option>
                   <option value="Needs Manual Research">Needs Manual Research</option>
                 </select>
@@ -640,6 +823,213 @@ export const WebsitesTableView: React.FC<WebsitesTableViewProps> = ({
               </div>
               <div>
                 <label className="block text-xs font-medium text-slate-700">
+                  Final Price
+                </label>
+                <input
+                  type="text"
+                  value={editingSite.finalPrice || ''}
+                  onChange={(e) =>
+                    setEditingSite({ ...editingSite, finalPrice: e.target.value })
+                  }
+                  placeholder="e.g. €65"
+                  className="mt-1 w-full rounded-md border border-slate-200 px-3 py-1.5 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700">
+                  Negotiation Stage
+                </label>
+                <select
+                  value={editingSite.negotiationStage || 'None'}
+                  onChange={(e) =>
+                    setEditingSite({
+                      ...editingSite,
+                      negotiationStage: e.target.value as WebsiteRow['negotiationStage'],
+                    })
+                  }
+                  className="mt-1 w-full rounded-md border border-slate-200 bg-white px-3 py-1.5 text-sm"
+                >
+                  <option value="None">None</option>
+                  <option value="Initial Contact Sent">Initial Contact Sent</option>
+                  <option value="Stage 1 — Initial Offer Queued">Stage 1 — Initial Offer Queued</option>
+                  <option value="Stage 1 — Offer Sent (20%)">Stage 1 — Offer Sent (20%)</option>
+                  <option value="Stage 1 Sent">Stage 1 Sent</option>
+                  <option value="Stage 2 — Second Offer Queued">Stage 2 — Second Offer Queued</option>
+                  <option value="Stage 2 — Offer Sent (35%)">Stage 2 — Offer Sent (35%)</option>
+                  <option value="Stage 2 Sent">Stage 2 Sent</option>
+                  <option value="Stage 3 — Best Rate Queued">Stage 3 — Best Rate Queued</option>
+                  <option value="Stage 3 — Best Rate Requested">Stage 3 — Best Rate Requested</option>
+                  <option value="Stage 3 Sent">Stage 3 Sent</option>
+                  <option value="Awaiting Publisher Response">Awaiting Publisher Response</option>
+                  <option value="Counteroffer Received">Counteroffer Received</option>
+                  <option value="Awaiting Final Approval">Awaiting Final Approval</option>
+                  <option value="Deal Confirmation Queued">Deal Confirmation Queued</option>
+                  <option value="Deal Confirmed">Deal Confirmed</option>
+                  <option value="Spreadsheet Archived">Spreadsheet Archived</option>
+                  <option value="Negotiation Rejected">Negotiation Rejected</option>
+                  <option value="Manual Review Required">Manual Review Required</option>
+                  <option value="Open for Stage 3">Open for Stage 3</option>
+                  <option value="Accepted">Accepted</option>
+                  <option value="Finalized">Finalized</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700">
+                  Negotiation Status
+                </label>
+                <select
+                  value={editingSite.negotiationOutcome || 'In Progress'}
+                  onChange={(e) =>
+                    setEditingSite({
+                      ...editingSite,
+                      negotiationOutcome: e.target.value as WebsiteRow['negotiationOutcome'],
+                    })
+                  }
+                  className="mt-1 w-full rounded-md border border-slate-200 bg-white px-3 py-1.5 text-sm"
+                >
+                  <option value="Initial Contact Sent">Initial Contact Sent</option>
+                  <option value="Awaiting Publisher Response">Awaiting Publisher Response</option>
+                  <option value="In Progress">In Progress</option>
+                  <option value="Stage 1 Sent">Stage 1 Sent</option>
+                  <option value="Stage 2 Sent">Stage 2 Sent</option>
+                  <option value="Stage 3 Sent">Stage 3 Sent</option>
+                  <option value="Counteroffer Received">Counteroffer Received</option>
+                  <option value="Deal Confirmed">Deal Confirmed</option>
+                  <option value="Spreadsheet Archived">Spreadsheet Archived</option>
+                  <option value="Negotiation Rejected">Negotiation Rejected</option>
+                  <option value="Manual Review Required">Manual Review Required</option>
+                  <option value="Accepted">Accepted</option>
+                  <option value="Open for Stage 3">Open for Stage 3</option>
+                  <option value="Negotiation Completed">Negotiation Completed</option>
+                  <option value="Not Completed">Not Completed</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700">
+                  Stage 1 Offer (20%)
+                </label>
+                <input
+                  type="text"
+                  value={editingSite.negotiationOffer || ''}
+                  onChange={(e) =>
+                    setEditingSite({ ...editingSite, negotiationOffer: e.target.value })
+                  }
+                  placeholder="Auto-calculated (20%)"
+                  className="mt-1 w-full rounded-md border border-slate-200 px-3 py-1.5 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700">
+                  Stage 2 Offer (35%)
+                </label>
+                <input
+                  type="text"
+                  value={editingSite.negotiationStage2Offer || ''}
+                  onChange={(e) =>
+                    setEditingSite({
+                      ...editingSite,
+                      negotiationStage2Offer: e.target.value,
+                    })
+                  }
+                  placeholder="Auto-calculated (35%)"
+                  className="mt-1 w-full rounded-md border border-slate-200 px-3 py-1.5 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700">
+                  Stage 3 Quoted Rate
+                </label>
+                <input
+                  type="text"
+                  value={editingSite.negotiationStage3Rate || ''}
+                  onChange={(e) =>
+                    setEditingSite({
+                      ...editingSite,
+                      negotiationStage3Rate: e.target.value,
+                    })
+                  }
+                  placeholder="Best discounted rate"
+                  className="mt-1 w-full rounded-md border border-slate-200 px-3 py-1.5 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700">
+                  Publisher Counteroffer
+                </label>
+                <input
+                  type="text"
+                  value={editingSite.publisherCounteroffer || ''}
+                  onChange={(e) =>
+                    setEditingSite({
+                      ...editingSite,
+                      publisherCounteroffer: e.target.value,
+                    })
+                  }
+                  placeholder="e.g. $80"
+                  className="mt-1 w-full rounded-md border border-slate-200 px-3 py-1.5 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700">
+                  Payment Method
+                </label>
+                <input
+                  type="text"
+                  value={editingSite.paymentMethod || ''}
+                  onChange={(e) =>
+                    setEditingSite({ ...editingSite, paymentMethod: e.target.value })
+                  }
+                  placeholder="PayPal or Payoneer"
+                  className="mt-1 w-full rounded-md border border-slate-200 px-3 py-1.5 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700">
+                  Backlink Terms
+                </label>
+                <input
+                  type="text"
+                  value={editingSite.backlinkTerms || ''}
+                  onChange={(e) =>
+                    setEditingSite({ ...editingSite, backlinkTerms: e.target.value })
+                  }
+                  placeholder="Do-follow backlink"
+                  className="mt-1 w-full rounded-md border border-slate-200 px-3 py-1.5 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700">
+                  Deal Confirmed Date
+                </label>
+                <input
+                  type="text"
+                  value={editingSite.dealConfirmedAtPKT || ''}
+                  onChange={(e) =>
+                    setEditingSite({
+                      ...editingSite,
+                      dealConfirmedAtPKT: e.target.value,
+                    })
+                  }
+                  placeholder="PKT timestamp"
+                  className="mt-1 w-full rounded-md border border-slate-200 px-3 py-1.5 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700">
+                  Negotiation Response
+                </label>
+                <input
+                  type="text"
+                  value={editingSite.negotiationResponse || ''}
+                  onChange={(e) =>
+                    setEditingSite({ ...editingSite, negotiationResponse: e.target.value })
+                  }
+                  placeholder="Publisher's reply to Stage 1 / 2 / 3 offer"
+                  className="mt-1 w-full rounded-md border border-slate-200 px-3 py-1.5 text-sm"
+                />
+              </div>
+              <div className="sm:col-span-2">
+                <label className="block text-xs font-medium text-slate-700">
                   Terms Offered
                 </label>
                 <input
@@ -681,6 +1071,204 @@ export const WebsitesTableView: React.FC<WebsitesTableViewProps> = ({
               </button>
             </div>
           </form>
+        </div>
+      )}
+
+      {/* Email & Negotiation History Modal */}
+      {historySite && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="flex max-h-[90vh] w-full max-w-3xl flex-col rounded-lg border border-slate-200 bg-white shadow-xl">
+            <div className="flex items-start justify-between gap-4 border-b border-slate-200 px-6 py-4">
+              <div>
+                <h3 className="text-base font-semibold text-slate-900">
+                  Email &amp; Negotiation History — {historySite.domainName}
+                </h3>
+                <p className="mt-0.5 font-mono-tabular text-xs text-slate-500">
+                  {historySite.contactEmail} · Thread ID: {historySite.gmailThreadId || 'N/A'}
+                  {historySite.originalEmailSubject
+                    ? ` · Subject: ${historySite.originalEmailSubject}`
+                    : ''}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setHistorySite(null)}
+                className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+                aria-label="Close history modal"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3 border-b border-slate-100 bg-slate-50 px-6 py-3 text-xs sm:grid-cols-6">
+              <div>
+                <p className="text-[10px] uppercase text-slate-500">Status</p>
+                <p className="font-semibold text-slate-900">
+                  {computeDealStatus(historySite)}
+                </p>
+              </div>
+              <div>
+                <p className="text-[10px] uppercase text-slate-500">Quoted Price</p>
+                <p className="font-mono-tabular font-semibold text-slate-900">
+                  {historySite.quotedPrice || '—'}
+                </p>
+              </div>
+              <div>
+                <p className="text-[10px] uppercase text-slate-500">Stage 1 (20%)</p>
+                <p className="font-mono-tabular font-semibold text-blue-700">
+                  {historySite.negotiationOffer || '—'}
+                </p>
+              </div>
+              <div>
+                <p className="text-[10px] uppercase text-slate-500">Stage 2 (35%)</p>
+                <p className="font-mono-tabular font-semibold text-slate-800">
+                  {historySite.negotiationStage2Offer || '—'}
+                </p>
+              </div>
+              <div>
+                <p className="text-[10px] uppercase text-slate-500">Counteroffer(s)</p>
+                <p className="font-mono-tabular font-semibold text-amber-700">
+                  {historySite.publisherCounteroffersHistory?.length
+                    ? historySite.publisherCounteroffersHistory.join(', ')
+                    : historySite.negotiationStage3Rate ||
+                      historySite.publisherCounteroffer ||
+                      '—'}
+                </p>
+              </div>
+              <div>
+                <p className="text-[10px] uppercase text-slate-500">Agreed Price</p>
+                <p className="font-mono-tabular font-semibold text-emerald-700">
+                  {historySite.finalPrice || '—'}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex-1 space-y-4 overflow-y-auto px-6 py-5">
+              {historySite.emailHistory && historySite.emailHistory.length > 0 ? (
+                historySite.emailHistory.map((entry, idx) => (
+                  <div
+                    key={entry.id || `${idx}-${entry.timestampPKT}`}
+                    className={`rounded-lg border p-4 text-xs ${
+                      entry.direction === 'Outgoing'
+                        ? 'border-blue-200 bg-blue-50/40'
+                        : 'border-emerald-200 bg-emerald-50/40'
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200/70 pb-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span
+                          className={`rounded px-2 py-0.5 text-[10px] font-semibold ${
+                            entry.direction === 'Outgoing'
+                              ? 'bg-blue-700 text-white'
+                              : 'bg-emerald-700 text-white'
+                          }`}
+                        >
+                          {entry.direction} · {entry.stageLabel}
+                        </span>
+                        <span className="font-mono-tabular text-[11px] text-slate-600">
+                          {entry.fromEmail} → {entry.toEmail}
+                        </span>
+                      </div>
+                      <span className="font-mono-tabular text-[11px] text-slate-500">
+                        {entry.timestampPKT}
+                      </span>
+                    </div>
+                    <p className="mt-2 font-medium text-slate-900">
+                      Subject: {entry.subject}
+                    </p>
+                    <pre className="mt-2 whitespace-pre-wrap font-sans text-xs leading-relaxed text-slate-700">
+                      {entry.body}
+                    </pre>
+                  </div>
+                ))
+              ) : (
+                <div className="space-y-3 text-xs">
+                  {historySite.initialEmailBody && (
+                    <div className="rounded-lg border border-blue-200 bg-blue-50/40 p-4">
+                      <p className="font-semibold text-blue-900">Initial Email Sent</p>
+                      <pre className="mt-2 whitespace-pre-wrap font-sans text-slate-700">
+                        {historySite.initialEmailBody}
+                      </pre>
+                    </div>
+                  )}
+                  {historySite.stage1EmailBody && (
+                    <div className="rounded-lg border border-blue-200 bg-blue-50/40 p-4">
+                      <p className="font-semibold text-blue-900">
+                        Stage 1 Negotiation Email (20%)
+                      </p>
+                      <pre className="mt-2 whitespace-pre-wrap font-sans text-slate-700">
+                        {historySite.stage1EmailBody}
+                      </pre>
+                    </div>
+                  )}
+                  {historySite.stage2EmailBody && (
+                    <div className="rounded-lg border border-blue-200 bg-blue-50/40 p-4">
+                      <p className="font-semibold text-blue-900">
+                        Stage 2 Negotiation Email (35%)
+                      </p>
+                      <pre className="mt-2 whitespace-pre-wrap font-sans text-slate-700">
+                        {historySite.stage2EmailBody}
+                      </pre>
+                    </div>
+                  )}
+                  {historySite.stage3EmailBody && (
+                    <div className="rounded-lg border border-blue-200 bg-blue-50/40 p-4">
+                      <p className="font-semibold text-blue-900">
+                        Stage 3 Negotiation Email (Best Rate)
+                      </p>
+                      <pre className="mt-2 whitespace-pre-wrap font-sans text-slate-700">
+                        {historySite.stage3EmailBody}
+                      </pre>
+                    </div>
+                  )}
+                  {historySite.publisherResponsesHistory?.map((resp, idx) => (
+                    <div
+                      key={idx}
+                      className="rounded-lg border border-emerald-200 bg-emerald-50/40 p-4"
+                    >
+                      <p className="font-semibold text-emerald-900">
+                        Publisher Response #{idx + 1}
+                      </p>
+                      <pre className="mt-2 whitespace-pre-wrap font-sans text-slate-700">
+                        {resp}
+                      </pre>
+                    </div>
+                  ))}
+                  {historySite.dealConfirmationEmailBody && (
+                    <div className="rounded-lg border border-emerald-200 bg-emerald-50/60 p-4">
+                      <p className="font-semibold text-emerald-900">
+                        Deal Confirmation Email ({historySite.dealConfirmationSentAtPKT || historySite.dealConfirmedAtPKT})
+                      </p>
+                      <pre className="mt-2 whitespace-pre-wrap font-sans text-slate-700">
+                        {historySite.dealConfirmationEmailBody}
+                      </pre>
+                    </div>
+                  )}
+                  {!historySite.initialEmailBody &&
+                    !historySite.stage1EmailBody &&
+                    !historySite.publisherResponsesHistory?.length && (
+                      <p className="py-8 text-center text-slate-500">
+                        No full email bodies recorded yet for this site.
+                      </p>
+                    )}
+                </div>
+              )}
+            </div>
+
+            <div className="flex items-center justify-end gap-2 border-t border-slate-200 px-6 py-3">
+              <button
+                type="button"
+                onClick={() => setHistorySite(null)}
+                className="rounded-md border border-slate-200 px-4 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              >
+                Close
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

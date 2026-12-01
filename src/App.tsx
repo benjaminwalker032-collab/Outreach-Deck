@@ -21,8 +21,11 @@ import {
 import {
   appendActivityLogToSheet,
   appendOriginalDataRows,
+  ensureFinalResultsTab,
   readMasterRows,
   syncMasterRowsToSheet,
+  upsertFinalResultsToSheet,
+  verifyAndArchiveDealInSpreadsheet,
   writeFinalReportTab,
   type SpreadsheetMetadata,
 } from './services/googleSheets.ts';
@@ -30,20 +33,37 @@ import {
   fetchThreadReplies,
   findOutreachDraft,
   getGmailProfile,
+  inspectGmailThreadForReply,
   sendGmailEmail,
 } from './services/gmailService.ts';
 import {
   buildFollowUpDraftText,
+  computeDealStatus,
   computeFinalReport,
   DEFAULT_SETTINGS,
   deduplicateAndBuildRows,
+  detectStageLabelFromEmail,
   getDailyStatsPKT,
+  mergeEmailHistory,
   personalizeTemplate,
 } from './services/outreachUtils.ts';
 import { addDaysPKT, formatPKTDateTime } from './shared/timezone.ts';
+import {
+  buildDealConfirmationEmail,
+  buildStage1NegotiationEmail,
+  buildStage2NegotiationEmail,
+  buildStage3NegotiationEmail,
+  calculateStage1Offer,
+  calculateStage2Offer,
+  evaluateStage3Offer,
+  parseNegotiationAmount,
+} from './shared/negotiationUtils.ts';
+import { normalizeCountryName } from './shared/countryUtils.ts';
 import { isValidOutreachEmail } from './shared/urlUtils.ts';
 import type {
   ActivityLogEntry,
+  EmailHistoryEntry,
+  EmailHistoryStageLabel,
   GmailReplyItem,
   OriginalDataRow,
   OutreachDraft,
@@ -81,6 +101,7 @@ interface PersistedWorkspace {
   activityLog: ActivityLogEntry[];
   settings: OutreachSettings;
   sheetConfig: SheetConfig;
+  hasCompletedInitialResearch?: boolean;
 }
 
 const DEFAULT_SHEET_CONFIG: SheetConfig = {
@@ -90,6 +111,7 @@ const DEFAULT_SHEET_CONFIG: SheetConfig = {
   workingTabName: 'Outreach Master',
   originalDataTabName: 'Original Data',
   finalReportTabName: 'Final Report',
+  finalResultsTabName: 'Final Results',
   activityLogTabName: 'Activity Log',
   lastSyncedPKT: '',
 };
@@ -99,14 +121,31 @@ function loadInitialWorkspace(): PersistedWorkspace {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<PersistedWorkspace>;
+      const savedSettings = parsed.settings || ({} as Partial<OutreachSettings>);
+      const isLegacyDefaultBody =
+        typeof savedSettings.englishBody === 'string' &&
+        savedSettings.englishBody.trim().startsWith('Hello {{domain}} Editorial Team,');
+      const isLegacyDefaultSubject =
+        savedSettings.englishSubject === 'Guest Post Collaboration Opportunity — {{domain}}';
+
+      const mergedSettings: OutreachSettings = {
+        ...DEFAULT_SETTINGS,
+        ...savedSettings,
+        ...(isLegacyDefaultBody ? { englishBody: DEFAULT_SETTINGS.englishBody } : {}),
+        ...(isLegacyDefaultSubject
+          ? { englishSubject: DEFAULT_SETTINGS.englishSubject }
+          : {}),
+      };
+
       return {
         sites: parsed.sites || [],
         originalRows: parsed.originalRows || [],
         drafts: parsed.drafts || [],
         replies: parsed.replies || [],
         activityLog: parsed.activityLog || [],
-        settings: { ...DEFAULT_SETTINGS, ...(parsed.settings || {}) },
+        settings: mergedSettings,
         sheetConfig: { ...DEFAULT_SHEET_CONFIG, ...(parsed.sheetConfig || {}) },
+        hasCompletedInitialResearch: Boolean(parsed.hasCompletedInitialResearch),
       };
     }
   } catch {
@@ -120,6 +159,7 @@ function loadInitialWorkspace(): PersistedWorkspace {
     activityLog: [],
     settings: DEFAULT_SETTINGS,
     sheetConfig: DEFAULT_SHEET_CONFIG,
+    hasCompletedInitialResearch: false,
   };
 }
 
@@ -153,8 +193,12 @@ export default function App() {
     null
   );
   const [syncingSheet, setSyncingSheet] = useState(false);
+  const [savingFinalResults, setSavingFinalResults] = useState(false);
   const [writingReport, setWritingReport] = useState(false);
   const [isResearching, setIsResearching] = useState(false);
+  const [hasCompletedInitialResearch, setHasCompletedInitialResearch] = useState<boolean>(
+    Boolean(initial.hasCompletedInitialResearch)
+  );
   const [researchProgress, setResearchProgress] = useState({
     current: 0,
     total: 0,
@@ -164,9 +208,26 @@ export default function App() {
 
   const [draftLoadStatus, setDraftLoadStatus] = useState('');
   const [isSyncingReplies, setIsSyncingReplies] = useState(false);
+  const [sendingDraftId, setSendingDraftId] = useState<string | null>(null);
   const [isSendingQueue, setIsSendingQueue] = useState(false);
   const [queueCountdownSec, setQueueCountdownSec] = useState<number | null>(null);
   const stopQueueRef = useRef(false);
+
+  // Refs for async send loops & callbacks so paced sends never read stale state
+  const sitesRef = useRef(sites);
+  sitesRef.current = sites;
+  const draftsRef = useRef(drafts);
+  draftsRef.current = drafts;
+  const activityLogRef = useRef(activityLog);
+  activityLogRef.current = activityLog;
+  const accessTokenRef = useRef(accessToken);
+  accessTokenRef.current = accessToken;
+  const connectedGmailRef = useRef(connectedGmail);
+  connectedGmailRef.current = connectedGmail;
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
+  const sheetConfigRef = useRef(sheetConfig);
+  sheetConfigRef.current = sheetConfig;
 
   const [nowPKTLabel, setNowPKTLabel] = useState(() => formatPKTDateTime(new Date()));
 
@@ -204,12 +265,13 @@ export default function App() {
         activityLog: activityLog.slice(0, 300),
         settings,
         sheetConfig,
+        hasCompletedInitialResearch,
       };
       localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
     } catch {
       // Ignore storage quota issues
     }
-  }, [sites, originalRows, drafts, replies, activityLog, settings, sheetConfig]);
+  }, [sites, originalRows, drafts, replies, activityLog, settings, sheetConfig, hasCompletedInitialResearch]);
 
   // Initialize Firebase Auth listener
   useEffect(() => {
@@ -272,22 +334,34 @@ export default function App() {
       const res = await googleSignIn();
       setAuthUser(res.user);
       setAccessToken(res.accessToken);
-      const profile = await getGmailProfile(res.accessToken);
-      setConnectedGmail(profile.emailAddress);
-      showToast(`Connected Google Workspace as ${profile.emailAddress}`);
 
-      // Automatically attempt to load the user's Gmail draft template
-      const draftRes = await findOutreachDraft(
-        res.accessToken,
-        settings.gmailDraftName
-      );
-      setDraftLoadStatus(draftRes.message);
-      if (draftRes.found && draftRes.subject && draftRes.body) {
-        setSettings((prev) => ({
-          ...prev,
-          englishSubject: draftRes.subject || prev.englishSubject,
-          englishBody: draftRes.body || prev.englishBody,
-        }));
+      let resolvedEmail = res.user.email || '';
+      try {
+        const profile = await getGmailProfile(res.accessToken);
+        if (profile.emailAddress) {
+          resolvedEmail = profile.emailAddress;
+        }
+      } catch {
+        // Fallback to Firebase user email if Gmail profile lookup fails
+      }
+
+      if (resolvedEmail) {
+        setConnectedGmail(resolvedEmail);
+        showToast(`Connected Google Workspace as ${resolvedEmail}`);
+      } else {
+        showToast('Connected Google Workspace.');
+      }
+
+      if (sheetConfig.spreadsheetId) {
+        try {
+          await ensureFinalResultsTab(
+            res.accessToken,
+            sheetConfig.spreadsheetId,
+            sheetConfig.finalResultsTabName || 'Final Results'
+          );
+        } catch {
+          // Non-blocking tab check
+        }
       }
     } catch (err) {
       showToast(
@@ -323,6 +397,15 @@ export default function App() {
 
     if (accessToken) {
       try {
+        await ensureFinalResultsTab(
+          accessToken,
+          meta.spreadsheetId,
+          sheetConfig.finalResultsTabName || 'Final Results'
+        );
+      } catch {
+        // Non-blocking tab check
+      }
+      try {
         const existingMaster = await readMasterRows(
           accessToken,
           meta.spreadsheetId,
@@ -331,13 +414,15 @@ export default function App() {
         if (existingMaster.length > 0 && sites.length === 0) {
           setSites(existingMaster);
           showToast(
-            `Loaded ${existingMaster.length} row(s) from "${meta.title}" (${workingTab}).`
+            `Connected "${meta.title}" and loaded ${existingMaster.length} row(s) from "${workingTab}".`
           );
+          return;
         }
       } catch {
         // Sheet might be brand new
       }
     }
+    showToast(`Connected Google Sheet "${meta.title}".`);
   };
 
   const handleImportUrls = async (rawUrls: string[], sourceLabel: string) => {
@@ -383,12 +468,14 @@ export default function App() {
   };
 
   const syncSitesIfConnected = async (updatedSites: WebsiteRow[]) => {
-    if (!accessToken || !sheetConfig.spreadsheetId) return;
+    const token = accessTokenRef.current;
+    const cfg = sheetConfigRef.current;
+    if (!token || !cfg.spreadsheetId) return;
     try {
       const syncedAt = await syncMasterRowsToSheet(
-        accessToken,
-        sheetConfig.spreadsheetId,
-        sheetConfig.workingTabName,
+        token,
+        cfg.spreadsheetId,
+        cfg.workingTabName,
         updatedSites
       );
       setSheetConfig((prev) => ({ ...prev, lastSyncedPKT: syncedAt }));
@@ -405,10 +492,11 @@ export default function App() {
       setImportOpen(true);
       return;
     }
+    const finalResultsTab = sheetConfig.finalResultsTabName || 'Final Results';
     setConfirmState({
       open: true,
-      title: 'Sync Master Table to Google Sheet?',
-      description: `This will update ${sites.length} row(s) in "${sheetConfig.workingTabName}" inside "${sheetConfig.spreadsheetTitle}". The Original Data tab remains untouched.`,
+      title: 'Sync Master Rows to Google Sheet?',
+      description: `This will non-destructively update ${sites.length} row(s) in "${sheetConfig.workingTabName}" and save outcomes in "${finalResultsTab}" inside "${sheetConfig.spreadsheetTitle}". Existing historical records are NEVER deleted or cleared.`,
       confirmLabel: 'Sync to Sheet',
       tone: 'primary',
       onConfirm: async () => {
@@ -421,13 +509,21 @@ export default function App() {
             sheetConfig.workingTabName,
             sites
           );
+          const finalRes = await upsertFinalResultsToSheet(
+            accessToken,
+            sheetConfig.spreadsheetId,
+            finalResultsTab,
+            sites
+          );
           setSheetConfig((prev) => ({ ...prev, lastSyncedPKT: syncedAt }));
           await addLog(
             'Sheet Sync',
             '',
-            `Synced ${sites.length} rows to "${sheetConfig.workingTabName}".`
+            `Synced ${sites.length} rows to "${sheetConfig.workingTabName}" and saved to "${finalResultsTab}" (${finalRes.appendedCount} appended, ${finalRes.updatedCount} updated).`
           );
-          showToast(`Synced ${sites.length} row(s) to Google Sheet.`);
+          showToast(
+            `Synced to Google Sheets (${finalRes.appendedCount + finalRes.updatedCount} Final Results updated).`
+          );
         } catch (err) {
           showToast(
             err instanceof Error ? err.message : 'Sheet sync failed.',
@@ -440,16 +536,103 @@ export default function App() {
     });
   };
 
+  const handleSaveFinalResultsToSheet = () => {
+    if (!accessToken || !sheetConfig.spreadsheetId) {
+      setImportOpen(true);
+      return;
+    }
+    const finalResultsTab = sheetConfig.finalResultsTabName || 'Final Results';
+    setConfirmState({
+      open: true,
+      title: `Save Outcomes to "${finalResultsTab}"?`,
+      description: `This will append new websites and update matching domains in "${finalResultsTab}" inside "${sheetConfig.spreadsheetTitle}" (Website URL, Domain Name, Country, Quoted Price, Final Price, Category). Existing rows from previous tasks are preserved and never cleared.`,
+      confirmLabel: 'Save to Final Results',
+      tone: 'primary',
+      onConfirm: async () => {
+        setConfirmState((s) => ({ ...s, open: false }));
+        setSavingFinalResults(true);
+        try {
+          const res = await upsertFinalResultsToSheet(
+            accessToken,
+            sheetConfig.spreadsheetId,
+            finalResultsTab,
+            sites
+          );
+          await addLog(
+            'Final Results Saved',
+            '',
+            `Saved to "${finalResultsTab}": ${res.appendedCount} appended, ${res.updatedCount} updated (previous rows preserved).`
+          );
+          showToast(
+            `Saved to "${finalResultsTab}" (${res.appendedCount} appended, ${res.updatedCount} updated). Previous records remain preserved.`
+          );
+        } catch (err) {
+          showToast(
+            err instanceof Error ? err.message : 'Failed to save Final Results.',
+            'error'
+          );
+        } finally {
+          setSavingFinalResults(false);
+        }
+      },
+    });
+  };
+
+  const handleClearWorkspace = () => {
+    const finalResultsTab = sheetConfig.finalResultsTabName || 'Final Results';
+    setConfirmState({
+      open: true,
+      title: 'Clear All Task Outcomes?',
+      description: `This will clear all imported websites, research results, email drafts, replies, and activity logs in OutreachDesk so you are ready for a new task. Your Google account, templates, and all saved data in the "${finalResultsTab}" Google Sheet tab remain preserved.`,
+      details: [
+        `${sites.length} website row(s)`,
+        `${originalRows.length} original import record(s)`,
+        `${drafts.length} email draft(s) and ${replies.length} reply record(s)`,
+        `"${finalResultsTab}" sheet data will NOT be removed`,
+      ],
+      confirmLabel: 'Clear All Outcomes',
+      tone: 'danger',
+      onConfirm: () => {
+        stopResearchRef.current = true;
+        stopQueueRef.current = true;
+        setIsResearching(false);
+        setHasCompletedInitialResearch(false);
+        setIsSendingQueue(false);
+        setQueueCountdownSec(null);
+        setResearchProgress({ current: 0, total: 0, currentDomain: '' });
+        setSites([]);
+        setOriginalRows([]);
+        setDrafts([]);
+        setReplies([]);
+        setActivityLog([]);
+        setSheetConfig((prev) => ({ ...prev, lastSyncedPKT: '' }));
+        setSettings((prev) => ({
+          ...prev,
+          outreachPaused: false,
+          pauseReason: '',
+        }));
+        setConfirmState((s) => ({ ...s, open: false }));
+        showToast(
+          `All task outcomes cleared. "${finalResultsTab}" sheet data remains preserved.`
+        );
+      },
+    });
+  };
+
   const researchOneSite = async (
     site: WebsiteRow,
-    tokenForServer: string
+    tokenForServer?: string | null
   ): Promise<WebsiteRow> => {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+    };
+    if (tokenForServer) {
+      headers.Authorization = `Bearer ${tokenForServer}`;
+    }
+
     const res = await fetch('/api/research/site', {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${tokenForServer}`,
-      },
+      headers,
       body: JSON.stringify({ url: site.websiteUrl }),
     });
 
@@ -476,7 +659,7 @@ export default function App() {
       ...site,
       websiteUrl: data.websiteUrl,
       domainName: data.domainName,
-      country: data.country,
+      country: normalizeCountryName(data.country),
       category: data.category,
       contactEmail: data.contactEmail,
       secondaryEmails: data.secondaryEmails,
@@ -489,10 +672,6 @@ export default function App() {
   };
 
   const handleResearchSingle = async (site: WebsiteRow) => {
-    if (!accessToken) {
-      await handleSignIn();
-      return;
-    }
     setIsResearching(true);
     setResearchProgress({ current: 1, total: 1, currentDomain: site.domainName });
     try {
@@ -507,18 +686,28 @@ export default function App() {
       );
       showToast(`Researched ${updated.domainName}: ${updated.researchStatus}`);
     } catch (err) {
-      showToast(
-        err instanceof Error ? err.message : 'Research failed.',
-        'error'
+      const msg = err instanceof Error ? err.message : 'Research failed.';
+      const nextSites = sites.map((s) =>
+        s.id === site.id
+          ? {
+              ...s,
+              researchStatus: 'Failed' as const,
+              remarks: `Research failed: ${msg}`,
+            }
+          : s
       );
+      setSites(nextSites);
+      await syncSitesIfConnected(nextSites);
+      showToast(msg, 'error');
     } finally {
       setIsResearching(false);
     }
   };
 
-  const handleRunResearchBatch = async () => {
-    if (!accessToken) {
-      await handleSignIn();
+  const handleRunResearchAll = async () => {
+    const unresearchedSites = sites.filter((s) => s.researchStatus !== 'Researched');
+    if (unresearchedSites.length === 0) {
+      showToast('All websites have already been successfully researched.');
       return;
     }
 
@@ -535,66 +724,127 @@ export default function App() {
       return;
     }
 
-    let queue = sites.filter((s) => s.researchStatus === 'Pending');
-    if (settings.supervisedTestMode) {
-      const firstFiveIds = new Set(
-        sites.slice(0, settings.supervisedBatchSize).map((s) => s.id)
-      );
-      queue = queue.filter((s) => firstFiveIds.has(s.id));
-    } else {
-      queue = queue.slice(0, remainingToday);
-    }
-
-    if (queue.length === 0) {
-      showToast('No pending websites eligible in current mode.');
-      return;
-    }
+    const queue = unresearchedSites.slice(0, remainingToday);
+    const isAgainRun = hasCompletedInitialResearch;
 
     setActiveTab('research');
     setIsResearching(true);
     stopResearchRef.current = false;
+    setResearchProgress({
+      current: 0,
+      total: queue.length,
+      currentDomain: queue[0]?.domainName || '',
+    });
 
     let workingSites = [...sites];
-    for (let i = 0; i < queue.length; i++) {
-      if (stopResearchRef.current) break;
-      const target = queue[i];
-      setResearchProgress({
-        current: i + 1,
-        total: queue.length,
-        currentDomain: target.domainName,
-      });
+    let processedCount = 0;
 
-      try {
-        const updated = await researchOneSite(target, accessToken);
-        workingSites = workingSites.map((s) => (s.id === target.id ? updated : s));
-        setSites(workingSites);
-        await addLog(
-          'Research',
-          updated.domainName,
-          `Status: ${updated.researchStatus} · Email: ${updated.contactEmail} · Country: ${updated.country}`
-        );
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Research error';
-        workingSites = workingSites.map((s) =>
-          s.id === target.id
-            ? {
-                ...s,
-                researchStatus: 'Needs Manual Research',
-                remarks: `Research error: ${msg}`,
-              }
-            : s
-        );
-        setSites(workingSites);
+    try {
+      for (let i = 0; i < queue.length; i++) {
+        if (stopResearchRef.current) break;
+        const target = queue[i];
+        setResearchProgress({
+          current: i + 1,
+          total: queue.length,
+          currentDomain: target.domainName,
+        });
+
+        try {
+          const updated = await researchOneSite(target, accessToken);
+          workingSites = workingSites.map((s) => (s.id === target.id ? updated : s));
+          setSites(workingSites);
+          processedCount++;
+          await addLog(
+            'Research',
+            updated.domainName,
+            `Status: ${updated.researchStatus} · Email: ${updated.contactEmail} · Country: ${updated.country}`
+          );
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Research error';
+          workingSites = workingSites.map((s) =>
+            s.id === target.id
+              ? {
+                  ...s,
+                  researchStatus: 'Failed',
+                  remarks: `Research failed: ${msg}`,
+                }
+              : s
+          );
+          setSites(workingSites);
+          processedCount++;
+          await addLog('Research', target.domainName, `Status: Failed · ${msg}`);
+        }
       }
+
+      await syncSitesIfConnected(workingSites);
+    } finally {
+      setHasCompletedInitialResearch(true);
+      setIsResearching(false);
     }
 
-    await syncSitesIfConnected(workingSites);
-    setIsResearching(false);
-    showToast(`Research batch finished (${queue.length} site(s) processed).`);
+    const remainingUnresearched = workingSites.filter(
+      (s) => s.researchStatus !== 'Researched'
+    ).length;
+
+    if (remainingUnresearched > 0) {
+      showToast(
+        `${isAgainRun ? 'Again Research' : 'Research All'} finished (${processedCount} processed). ${remainingUnresearched} website(s) still unresearched — use "Again Research" to retry.`
+      );
+    } else {
+      showToast(
+        `${isAgainRun ? 'Again Research' : 'Research All'} finished! All ${workingSites.length} website(s) are researched.`
+      );
+    }
   };
 
   const handleUpdateSite = async (siteId: string, patch: Partial<WebsiteRow>) => {
-    const nextSites = sites.map((s) => (s.id === siteId ? { ...s, ...patch } : s));
+    const normalizedPatch =
+      patch.country !== undefined
+        ? { ...patch, country: normalizeCountryName(patch.country) }
+        : patch;
+    const nextSites = sites.map((s) => {
+      if (s.id !== siteId) return s;
+      const updated = { ...s, ...normalizedPatch };
+      if (
+        patch.contactEmail !== undefined &&
+        isValidOutreachEmail(patch.contactEmail).valid
+      ) {
+        if (
+          updated.emailStatus === 'Skipped — No Email' ||
+          updated.emailStatus === 'Skipped — Invalid Email' ||
+          updated.emailStatus === 'Failed'
+        ) {
+          updated.emailStatus = 'Not Started';
+        }
+        if (updated.researchStatus === 'Needs Manual Research') {
+          updated.researchStatus = 'Researched';
+        }
+      }
+      if (patch.quotedPrice !== undefined) {
+        const stage1 = calculateStage1Offer(patch.quotedPrice);
+        const stage2 = calculateStage2Offer(patch.quotedPrice);
+        if (
+          !updated.negotiationStage ||
+          updated.negotiationStage === 'None' ||
+          updated.negotiationStage === 'Stage 1 — Initial Offer Queued'
+        ) {
+          updated.negotiationOffer = stage1.valid ? stage1.formattedOffer : '';
+        }
+        if (
+          !updated.negotiationStage ||
+          updated.negotiationStage === 'None' ||
+          updated.negotiationStage === 'Stage 1 — Initial Offer Queued' ||
+          updated.negotiationStage === 'Stage 1 — Offer Sent' ||
+          updated.negotiationStage === 'Stage 1 — Initial Offer Sent (20%)' ||
+          updated.negotiationStage === 'Stage 1 — Response Received' ||
+          updated.negotiationStage === 'Awaiting Publisher Response' ||
+          updated.negotiationStage === 'Stage 2 — Second Offer Queued'
+        ) {
+          updated.negotiationStage2Offer = stage2.valid ? stage2.formattedOffer : '';
+        }
+      }
+      return updated;
+    });
     setSites(nextSites);
     await syncSitesIfConnected(nextSites);
     showToast('Updated website record.');
@@ -607,14 +857,22 @@ export default function App() {
     category: string
   ) => {
     const validEmail = isValidOutreachEmail(email).valid;
+    const normalizedCountry = normalizeCountryName(country);
     const nextSites = sites.map((s) =>
       s.id === siteId
         ? {
             ...s,
             contactEmail: email,
-            country,
+            country: normalizedCountry,
             category,
             researchStatus: validEmail ? ('Researched' as const) : ('Needs Manual Research' as const),
+            emailStatus:
+              validEmail &&
+              (s.emailStatus === 'Skipped — No Email' ||
+                s.emailStatus === 'Skipped — Invalid Email' ||
+                s.emailStatus === 'Failed')
+                ? ('Not Started' as const)
+                : s.emailStatus,
             remarks: `${s.remarks ? `${s.remarks} · ` : ''}Manually verified on ${formatPKTDateTime(new Date())}`,
           }
         : s
@@ -644,16 +902,21 @@ export default function App() {
   };
 
   const handleGenerateDrafts = async () => {
-    if (!connectedGmail) {
-      showToast('Connect your Gmail account first before preparing drafts.', 'error');
+    if (sites.length === 0) {
+      showToast('Import websites first before preparing outreach drafts.', 'error');
       return;
     }
 
-    const candidatePool = settings.supervisedTestMode
-      ? sites.slice(0, settings.supervisedBatchSize)
-      : sites;
+    const researchedCount = sites.filter((s) => s.researchStatus === 'Researched').length;
+    if (researchedCount === 0) {
+      showToast(
+        'No researched websites ready yet. Run Research All first in the Research Queue.',
+        'error'
+      );
+      return;
+    }
 
-    // Track already contacted or queued emails & domains so we NEVER email the same contact twice
+    // Track already contacted or active queued emails & domains so we NEVER email the same contact twice
     const contactedEmails = new Set<string>();
     const contactedDomains = new Set<string>();
     for (const s of sites) {
@@ -663,7 +926,11 @@ export default function App() {
       }
     }
     for (const d of drafts) {
-      if (d.approvalStatus !== 'Skipped') {
+      if (
+        d.approvalStatus === 'Pending Approval' ||
+        d.approvalStatus === 'Approved' ||
+        d.approvalStatus === 'Sent'
+      ) {
         contactedEmails.add(d.toEmail.toLowerCase());
         contactedDomains.add(d.domainName.toLowerCase());
       }
@@ -672,13 +939,14 @@ export default function App() {
     const newDrafts: OutreachDraft[] = [];
     let skippedNoEmail = 0;
     let skippedInvalid = 0;
+    let skippedAlreadyQueuedOrSent = 0;
     const nextSites = [...sites];
+    const senderEmail = connectedGmail || '';
 
     for (let idx = 0; idx < nextSites.length; idx++) {
       const site = nextSites[idx];
-      if (!candidatePool.some((c) => c.id === site.id)) continue;
       if (site.researchStatus !== 'Researched') continue;
-      if (site.emailStatus !== 'Not Started') continue;
+      if (site.emailStatus !== 'Not Started' && site.emailStatus !== 'Failed') continue;
       if (site.optedOut) continue;
 
       const email = (site.contactEmail || '').trim();
@@ -707,32 +975,28 @@ export default function App() {
         contactedEmails.has(email.toLowerCase()) ||
         contactedDomains.has(site.domainName.toLowerCase())
       ) {
-        nextSites[idx] = {
-          ...site,
-          emailStatus: 'Skipped — Invalid Email',
-          remarks: `${site.remarks ? `${site.remarks} · ` : ''}Skipped: duplicate contact/domain protection`,
-        };
+        skippedAlreadyQueuedOrSent++;
         continue;
       }
 
       contactedEmails.add(email.toLowerCase());
       contactedDomains.add(site.domainName.toLowerCase());
 
-      const lang = site.language === 'es' ? 'es' : 'en';
-      const rawSubject =
-        lang === 'es' ? settings.spanishSubject : settings.englishSubject;
-      const rawBody = lang === 'es' ? settings.spanishBody : settings.englishBody;
+      // Default to the user's configured default English email template
+      const lang = 'en' as const;
+      const rawSubject = settings.englishSubject;
+      const rawBody = settings.englishBody;
 
       newDrafts.push({
-        id: `draft-${site.id}-${Date.now()}`,
+        id: `draft-${site.id}-${Date.now()}-${idx}`,
         siteId: site.id,
         domainName: site.domainName,
         toEmail: email,
         country: site.country,
         category: site.category,
         language: lang,
-        subject: personalizeTemplate(rawSubject, site, settings, connectedGmail),
-        body: personalizeTemplate(rawBody, site, settings, connectedGmail),
+        subject: personalizeTemplate(rawSubject, site, settings, senderEmail),
+        body: personalizeTemplate(rawBody, site, settings, senderEmail),
         isFollowUp: false,
         followUpNumber: 0,
         approvalStatus: 'Pending Approval',
@@ -753,78 +1017,64 @@ export default function App() {
       await syncSitesIfConnected(nextSites);
     }
 
+    if (newDrafts.length === 0) {
+      const parts: string[] = [];
+      if (skippedNoEmail > 0) parts.push(`${skippedNoEmail} missing email`);
+      if (skippedInvalid > 0) parts.push(`${skippedInvalid} invalid email`);
+      if (skippedAlreadyQueuedOrSent > 0) {
+        parts.push(`${skippedAlreadyQueuedOrSent} already queued or sent`);
+      }
+      showToast(
+        parts.length > 0
+          ? `Prepared 0 new draft(s) (${parts.join(', ')}).`
+          : 'No new researched sites eligible for drafts — all researched sites are already queued, sent, or skipped.'
+      );
+      return;
+    }
+
     showToast(
-      `Prepared ${newDrafts.length} draft(s). Skipped ${skippedNoEmail} missing email, ${skippedInvalid} invalid.`
+      `Prepared ${newDrafts.length} draft(s).${
+        skippedNoEmail || skippedInvalid
+          ? ` Skipped ${skippedNoEmail} missing email, ${skippedInvalid} invalid.`
+          : ''
+      }`
     );
   };
 
-  const executeSingleDraftSend = async (draft: OutreachDraft) => {
-    if (!accessToken || !connectedGmail) {
-      showToast('Connect your Gmail account before sending.', 'error');
-      return;
-    }
+  const executeSingleDraftSend = async (
+    draft: OutreachDraft
+  ): Promise<'sent' | 'failed' | 'stop'> => {
+    const token = accessTokenRef.current;
+    const senderEmail = connectedGmailRef.current;
+    const curSettings = settingsRef.current;
+    const curSites = sitesRef.current;
+    const curLogs = activityLogRef.current;
 
-    const daily = getDailyStatsPKT(sites, activityLog);
-    if (daily.sentToday >= settings.dailyEmailLimit) {
+    if (!token || !senderEmail) {
       showToast(
-        `Daily outreach limit (${settings.dailyEmailLimit}/day PKT) reached.`,
+        'Gmail session is not authorized. Please click "Authorize Gmail to Send" and sign in with Google.',
         'error'
       );
-      return;
+      return 'stop';
     }
 
-    if (settings.outreachPaused) {
+    const dailyStats = getDailyStatsPKT(curSites, curLogs);
+    if (dailyStats.sentToday >= curSettings.dailyEmailLimit) {
+      showToast(
+        `Daily outreach limit (${curSettings.dailyEmailLimit}/day PKT) reached.`,
+        'error'
+      );
+      return 'stop';
+    }
+
+    if (curSettings.outreachPaused) {
       showToast('Outreach is paused due to bounce rate safety threshold.', 'error');
-      return;
+      return 'stop';
     }
 
-    const res = await sendGmailEmail(accessToken, {
-      fromEmail: connectedGmail,
-      fromName: settings.senderName,
-      toEmail: draft.toEmail,
-      subject: draft.subject,
-      body: draft.body,
-      threadId: draft.threadId,
-    });
-
-    const nowPKT = formatPKTDateTime(new Date());
-
-    if (res.ok && res.messageId) {
-      setDrafts((prev) =>
-        prev.map((d) =>
-          d.id === draft.id ? { ...d, approvalStatus: 'Sent' } : d
-        )
-      );
-
-      const nextSites = sites.map((s) => {
-        if (s.id !== draft.siteId) return s;
-        const nextFollowCount = draft.isFollowUp ? draft.followUpNumber : 0;
-        const nextFollowDate =
-          nextFollowCount < 2
-            ? addDaysPKT(nowPKT, nextFollowCount === 0 ? 5 : 10)
-            : '';
-        return {
-          ...s,
-          emailSentDate: draft.isFollowUp ? s.emailSentDate || nowPKT : nowPKT,
-          emailStatus: 'Sent' as const,
-          gmailThreadId: res.threadId || s.gmailThreadId,
-          gmailMessageId: res.messageId || s.gmailMessageId,
-          senderAccount: connectedGmail,
-          followUpCount: nextFollowCount,
-          nextFollowUpDate: nextFollowDate,
-        };
-      });
-
-      setSites(nextSites);
-      await syncSitesIfConnected(nextSites);
-      await addLog(
-        'Email Sent',
-        draft.domainName,
-        `Gmail confirmed send to ${draft.toEmail} (Thread ${res.threadId})`
-      );
-      showToast(`Email sent to ${draft.toEmail}`);
-    } else {
-      const reason = res.error || 'Unknown Gmail API error';
+    const emailCheck = isValidOutreachEmail(draft.toEmail);
+    if (!emailCheck.valid) {
+      const reason = emailCheck.reason || 'Invalid recipient email address.';
       setDrafts((prev) =>
         prev.map((d) =>
           d.id === draft.id
@@ -832,45 +1082,549 @@ export default function App() {
             : d
         )
       );
-      const nextSites = sites.map((s) =>
-        s.id === draft.siteId
-          ? {
-              ...s,
-              emailStatus: 'Failed' as const,
-              remarks: `${s.remarks ? `${s.remarks} · ` : ''}Gmail error: ${reason}`,
-            }
-          : s
+      showToast(`Cannot send to ${draft.domainName}: ${reason}`, 'error');
+      return 'failed';
+    }
+
+    // Prevent duplicate Stage 1, Stage 2, Stage 3, or Deal Confirmation emails
+    const targetSite = curSites.find((s) => s.id === draft.siteId);
+    if (draft.isNegotiation) {
+      const stageNum = draft.negotiationStage || 1;
+      const siteStage = targetSite?.negotiationStage || 'None';
+
+      const duplicateStage1 =
+        stageNum === 1 &&
+        (siteStage === 'Stage 1 — Offer Sent' ||
+          siteStage === 'Stage 1 — Offer Sent (20%)' ||
+          siteStage === 'Stage 1 — Initial Offer Sent (20%)' ||
+          siteStage === 'Stage 1 — Response Received' ||
+          siteStage === 'Awaiting Publisher Response' ||
+          siteStage === 'Counteroffer Received' ||
+          siteStage === 'Stage 2 — Second Offer Queued' ||
+          siteStage === 'Stage 2 — Offer Sent (35%)' ||
+          siteStage === 'Stage 2 — Second Offer Sent (35%)' ||
+          siteStage === 'Stage 3 — Best Rate Queued' ||
+          siteStage === 'Stage 3 — Best Rate Requested' ||
+          siteStage === 'Deal Confirmation Queued' ||
+          siteStage === 'Deal Confirmed' ||
+          siteStage === 'Negotiation Rejected' ||
+          siteStage === 'Accepted' ||
+          siteStage === 'Open for Stage 3' ||
+          siteStage === 'Awaiting Final Approval' ||
+          siteStage === 'Negotiation Completed' ||
+          siteStage === 'Finalized');
+
+      const duplicateStage2 =
+        stageNum === 2 &&
+        (Boolean(targetSite?.negotiationStage2SentAtPKT) ||
+          siteStage === 'Stage 2 — Offer Sent (35%)' ||
+          siteStage === 'Stage 2 — Second Offer Sent (35%)' ||
+          siteStage === 'Stage 3 — Best Rate Queued' ||
+          siteStage === 'Stage 3 — Best Rate Requested' ||
+          siteStage === 'Deal Confirmation Queued' ||
+          siteStage === 'Deal Confirmed' ||
+          siteStage === 'Negotiation Rejected' ||
+          siteStage === 'Accepted' ||
+          siteStage === 'Open for Stage 3' ||
+          siteStage === 'Awaiting Final Approval' ||
+          siteStage === 'Negotiation Completed' ||
+          siteStage === 'Finalized');
+
+      const duplicateStage3 =
+        stageNum === 3 &&
+        (Boolean(targetSite?.negotiationStage3SentAtPKT) ||
+          siteStage === 'Stage 3 — Best Rate Requested' ||
+          siteStage === 'Deal Confirmation Queued' ||
+          siteStage === 'Deal Confirmed' ||
+          siteStage === 'Negotiation Rejected' ||
+          siteStage === 'Accepted' ||
+          siteStage === 'Awaiting Final Approval' ||
+          siteStage === 'Negotiation Completed' ||
+          siteStage === 'Finalized');
+
+      const duplicateDealConfirm =
+        stageNum === 4 &&
+        (Boolean(targetSite?.dealConfirmedAtPKT) ||
+          siteStage === 'Deal Confirmed' ||
+          siteStage === 'Finalized');
+
+      const alreadySentDraft = draftsRef.current.some(
+        (d) =>
+          d.id !== draft.id &&
+          d.isNegotiation &&
+          (d.negotiationStage || 1) === stageNum &&
+          (d.siteId === draft.siteId ||
+            d.domainName.toLowerCase() === draft.domainName.toLowerCase()) &&
+          d.approvalStatus === 'Sent'
       );
-      setSites(nextSites);
-      await syncSitesIfConnected(nextSites);
+
+      if (
+        duplicateStage1 ||
+        duplicateStage2 ||
+        duplicateStage3 ||
+        duplicateDealConfirm ||
+        alreadySentDraft
+      ) {
+        const label =
+          stageNum === 4
+            ? 'Deal Confirmation'
+            : `Stage ${stageNum} negotiation`;
+        setDrafts((prev) =>
+          prev.map((d) =>
+            d.id === draft.id
+              ? {
+                  ...d,
+                  approvalStatus: 'Skipped',
+                  errorReason: `Duplicate ${label} prevented.`,
+                }
+              : d
+          )
+        );
+        showToast(
+          `Duplicate prevented: ${label} already sent for ${draft.domainName}.`,
+          'error'
+        );
+        return 'failed';
+      }
+    }
+
+    setSendingDraftId(draft.id);
+    try {
+      let outgoingSubject = draft.subject;
+      let outgoingToEmail = draft.toEmail;
+      let outgoingThreadId = draft.threadId || targetSite?.gmailThreadId || undefined;
+      let inReplyTo: string | undefined;
+      let references: string | undefined;
+      let threadOriginalSubject: string | undefined;
+
+      // Part 3: Always send negotiation messages as replies within the original Gmail thread
+      if (draft.isNegotiation) {
+        const threadToInspect = (outgoingThreadId || '').trim();
+        const threadCheck = await inspectGmailThreadForReply(
+          token,
+          threadToInspect,
+          senderEmail
+        );
+
+        if (!threadCheck.found || !threadCheck.threadId) {
+          if (threadCheck.authExpired) {
+            clearAccessToken();
+            accessTokenRef.current = null;
+            setAccessToken(null);
+          }
+          const manualReason =
+            threadCheck.error ||
+            'Original Gmail thread could not be identified. Manual review required.';
+          setDrafts((prev) =>
+            prev.map((d) =>
+              d.id === draft.id
+                ? { ...d, approvalStatus: 'Failed', errorReason: manualReason }
+                : d
+            )
+          );
+          const flaggedSites = sitesRef.current.map((s) =>
+            s.id === draft.siteId
+              ? {
+                  ...s,
+                  negotiationStage: 'Manual Review Required' as const,
+                  negotiationOutcome: 'Manual Review Required' as const,
+                  remarks: `${s.remarks ? `${s.remarks} · ` : ''}Stopped: ${manualReason}`,
+                }
+              : s
+          );
+          sitesRef.current = flaggedSites;
+          setSites(flaggedSites);
+          await syncSitesIfConnected(flaggedSites);
+          await addLog('Email Failed', draft.domainName, manualReason);
+          showToast(`${draft.domainName}: ${manualReason}`, 'error');
+          return threadCheck.authExpired ? 'stop' : 'failed';
+        }
+
+        // Part 3 Rule 6: Check actual Gmail thread sent history to prevent duplicates
+        const stageNum = draft.negotiationStage || 1;
+        const fingerprint =
+          stageNum === 1
+            ? 'would you be willing to offer this placement for'
+            : stageNum === 2
+              ? 'per post and look forward to building a lasting collaboration'
+              : stageNum === 3
+                ? 'best discounted rate for long-term cooperation'
+                : 'we agree to the rate of';
+        const alreadyInGmailHistory = (threadCheck.sentBodies || []).some((b) =>
+          b.toLowerCase().includes(fingerprint)
+        );
+        if (alreadyInGmailHistory) {
+          const dupMsg = `Gmail thread history already contains Stage ${stageNum === 4 ? 'Deal Confirmation' : stageNum}. Duplicate send blocked.`;
+          setDrafts((prev) =>
+            prev.map((d) =>
+              d.id === draft.id
+                ? { ...d, approvalStatus: 'Skipped', errorReason: dupMsg }
+                : d
+            )
+          );
+          showToast(`${draft.domainName}: ${dupMsg}`, 'error');
+          return 'failed';
+        }
+
+        outgoingThreadId = threadCheck.threadId;
+        threadOriginalSubject = threadCheck.originalSubject;
+        outgoingSubject = threadCheck.replySubject || draft.subject;
+        outgoingToEmail = threadCheck.recipientEmail || draft.toEmail;
+        inReplyTo = threadCheck.inReplyTo;
+        references = threadCheck.references;
+      }
+
+      const res = await sendGmailEmail(token, {
+        fromEmail: senderEmail,
+        fromName: curSettings.senderName,
+        toEmail: outgoingToEmail,
+        subject: outgoingSubject,
+        body: draft.body,
+        threadId: outgoingThreadId,
+        inReplyTo,
+        references,
+      });
+
+      const nowPKT = formatPKTDateTime(new Date());
+
+      if (res.ok && res.messageId) {
+        setDrafts((prev) =>
+          prev.map((d) =>
+            d.id === draft.id
+              ? {
+                  ...d,
+                  subject: outgoingSubject,
+                  toEmail: outgoingToEmail,
+                  threadId: res.threadId || outgoingThreadId,
+                  approvalStatus: 'Sent',
+                  errorReason: undefined,
+                }
+              : d
+          )
+        );
+
+        const negStage = draft.negotiationStage || 1;
+        const stageLabel: EmailHistoryStageLabel = draft.isNegotiation
+          ? negStage === 4
+            ? 'Deal Confirmation'
+            : negStage === 3
+              ? 'Stage 3 (Best Rate)'
+              : negStage === 2
+                ? 'Stage 2 (35%)'
+                : 'Stage 1 (20%)'
+          : draft.isFollowUp
+            ? draft.followUpNumber === 2
+              ? 'Follow-Up #2'
+              : 'Follow-Up #1'
+            : 'Initial Contact';
+
+        const sentHistoryEntry: EmailHistoryEntry = {
+          id: res.messageId,
+          direction: 'Outgoing',
+          stageLabel,
+          fromEmail: senderEmail,
+          toEmail: outgoingToEmail,
+          subject: outgoingSubject,
+          body: draft.body,
+          timestampPKT: nowPKT,
+          threadId: res.threadId || outgoingThreadId || '',
+          extractedPrice: draft.dealPrice || draft.negotiationOffer || undefined,
+          statusSnapshot: draft.isNegotiation
+            ? negStage === 4
+              ? 'Deal Confirmed'
+              : `Stage ${negStage} Sent`
+            : 'Initial Contact Sent',
+        };
+
+        let updatedSites = sitesRef.current.map((s) => {
+          if (s.id !== draft.siteId) return s;
+          const nextHistory = mergeEmailHistory(s.emailHistory, [sentHistoryEntry]);
+
+          if (draft.isNegotiation) {
+            if (negStage === 4) {
+              const confirmedPrice =
+                draft.dealPrice || draft.negotiationOffer || s.finalPrice || '';
+              const nextSite: WebsiteRow = {
+                ...s,
+                gmailThreadId: res.threadId || s.gmailThreadId,
+                originalEmailSubject: threadOriginalSubject || s.originalEmailSubject,
+                finalPrice: confirmedPrice,
+                negotiationStage: 'Deal Confirmed',
+                negotiationOutcome: 'Deal Confirmed',
+                dealStatus: 'Deal Confirmed',
+                paymentMethod: 'PayPal or Payoneer',
+                backlinkTerms: 'Do-follow backlink',
+                dealConfirmedAtPKT: nowPKT,
+                dealConfirmationEmailBody: draft.body,
+                dealConfirmationSentAtPKT: nowPKT,
+                emailHistory: nextHistory,
+                remarks: `${s.remarks ? `${s.remarks} · ` : ''}Deal Confirmed at ${confirmedPrice} (Do-follow, PayPal/Payoneer) on ${nowPKT}`,
+              };
+              return nextSite;
+            }
+            if (negStage === 3) {
+              return {
+                ...s,
+                gmailThreadId: res.threadId || s.gmailThreadId,
+                originalEmailSubject: threadOriginalSubject || s.originalEmailSubject,
+                negotiationStage: 'Stage 3 — Best Rate Requested' as const,
+                negotiationStage3SentAtPKT: nowPKT,
+                stage3EmailBody: draft.body,
+                emailHistory: nextHistory,
+                dealStatus: 'Stage 3 Sent',
+                negotiationOutcome: 'In Progress' as const,
+                remarks: `${s.remarks ? `${s.remarks} · ` : ''}Stage 3 best discounted rate requested on ${nowPKT}`,
+              };
+            }
+            if (negStage === 2) {
+              return {
+                ...s,
+                gmailThreadId: res.threadId || s.gmailThreadId,
+                originalEmailSubject: threadOriginalSubject || s.originalEmailSubject,
+                negotiationStage: 'Stage 2 — Offer Sent (35%)' as const,
+                negotiationStage2Offer:
+                  draft.negotiationOffer || s.negotiationStage2Offer || '',
+                negotiationStage2SentAtPKT: nowPKT,
+                stage2EmailBody: draft.body,
+                emailHistory: nextHistory,
+                dealStatus: 'Stage 2 Sent',
+                negotiationOutcome: 'In Progress' as const,
+                remarks: `${s.remarks ? `${s.remarks} · ` : ''}Stage 2 offer (${draft.negotiationOffer || ''}) sent on ${nowPKT}`,
+              };
+            }
+            return {
+              ...s,
+              gmailThreadId: res.threadId || s.gmailThreadId,
+              originalEmailSubject: threadOriginalSubject || s.originalEmailSubject,
+              negotiationStage: 'Stage 1 — Offer Sent (20%)' as const,
+              negotiationOffer: draft.negotiationOffer || s.negotiationOffer || '',
+              negotiationSentAtPKT: nowPKT,
+              stage1EmailBody: draft.body,
+              emailHistory: nextHistory,
+              dealStatus: 'Stage 1 Sent',
+              negotiationOutcome: 'In Progress' as const,
+              remarks: `${s.remarks ? `${s.remarks} · ` : ''}Stage 1 offer (${draft.negotiationOffer || ''}) sent on ${nowPKT}`,
+            };
+          }
+          const nextFollowCount = draft.isFollowUp ? draft.followUpNumber : 0;
+          const nextFollowDate =
+            nextFollowCount < 2
+              ? addDaysPKT(nowPKT, nextFollowCount === 0 ? 5 : 10)
+              : '';
+          return {
+            ...s,
+            emailSentDate: draft.isFollowUp ? s.emailSentDate || nowPKT : nowPKT,
+            emailStatus: 'Sent' as const,
+            gmailThreadId: res.threadId || s.gmailThreadId,
+            gmailMessageId: res.messageId || s.gmailMessageId,
+            originalEmailSubject: draft.isFollowUp
+              ? s.originalEmailSubject || outgoingSubject
+              : outgoingSubject,
+            initialEmailBody: draft.isFollowUp
+              ? s.initialEmailBody || ''
+              : draft.body,
+            emailHistory: nextHistory,
+            dealStatus: computeDealStatus({
+              ...s,
+              emailStatus: 'Sent',
+            }),
+            senderAccount: senderEmail,
+            followUpCount: nextFollowCount,
+            nextFollowUpDate: nextFollowDate,
+          };
+        });
+
+        sitesRef.current = updatedSites;
+        setSites(updatedSites);
+
+        // Save to Google Sheets & verify + archive on Deal Confirmation
+        const curSheetCfg = sheetConfigRef.current;
+        if (draft.isNegotiation && negStage === 4) {
+          const confirmedSite = updatedSites.find((s) => s.id === draft.siteId);
+          if (confirmedSite && curSheetCfg.spreadsheetId) {
+            const archiveRes = await verifyAndArchiveDealInSpreadsheet(
+              token,
+              curSheetCfg.spreadsheetId,
+              curSheetCfg,
+              confirmedSite,
+              updatedSites
+            );
+            if (archiveRes.verified) {
+              updatedSites = updatedSites.map((s) =>
+                s.id === draft.siteId
+                  ? {
+                      ...s,
+                      negotiationStage: 'Spreadsheet Archived' as const,
+                      negotiationOutcome: 'Spreadsheet Archived' as const,
+                      dealStatus: 'Spreadsheet Archived',
+                      spreadsheetVerifiedAtPKT: nowPKT,
+                      spreadsheetSyncError: '',
+                      remarks: `${s.remarks ? `${s.remarks} · ` : ''}Verified & archived in Google Sheets on ${nowPKT}`,
+                    }
+                  : s
+              );
+              sitesRef.current = updatedSites;
+              setSites(updatedSites);
+              await addLog(
+                'Deal Archived',
+                draft.domainName,
+                `Confirmed deal verified in Final Results & Outreach Master in Google Sheets; removed ${draft.domainName} from active negotiations.`
+              );
+              showToast(
+                `Deal Confirmed at ${confirmedSite.finalPrice} & verified in Google Sheets — moved to Spreadsheet Archive.`
+              );
+              return 'sent';
+            } else {
+              updatedSites = updatedSites.map((s) =>
+                s.id === draft.siteId
+                  ? {
+                      ...s,
+                      spreadsheetSyncError:
+                        archiveRes.error || 'Spreadsheet verification failed.',
+                    }
+                  : s
+              );
+              sitesRef.current = updatedSites;
+              setSites(updatedSites);
+              showToast(
+                `Deal Confirmed, but Google Sheet verification failed (${archiveRes.error}). Record kept in active negotiations for retry.`,
+                'error'
+              );
+              return 'sent';
+            }
+          } else if (confirmedSite) {
+            updatedSites = updatedSites.map((s) =>
+              s.id === draft.siteId
+                ? {
+                    ...s,
+                    spreadsheetSyncError:
+                      'No Google Sheet connected yet. Connect a sheet to verify & archive this deal.',
+                  }
+                : s
+            );
+            sitesRef.current = updatedSites;
+            setSites(updatedSites);
+          }
+        } else {
+          await syncSitesIfConnected(updatedSites);
+        }
+
+        await addLog(
+          draft.isNegotiation
+            ? negStage === 4
+              ? 'Deal Confirmed'
+              : 'Negotiation Sent'
+            : 'Email Sent',
+          draft.domainName,
+          draft.isNegotiation
+            ? negStage === 4
+              ? `Deal Confirmed at ${draft.dealPrice || draft.negotiationOffer} with ${outgoingToEmail} (Thread ${res.threadId})`
+              : negStage === 3
+                ? `Stage 3 best discounted rate requested from ${outgoingToEmail} (Thread ${res.threadId})`
+                : `Stage ${negStage} offer ${draft.negotiationOffer || ''} sent to ${outgoingToEmail} (Thread ${res.threadId})`
+            : `Gmail confirmed send to ${outgoingToEmail} (Thread ${res.threadId})`
+        );
+        showToast(
+          draft.isNegotiation
+            ? negStage === 4
+              ? `Deal Confirmed with ${draft.domainName} at ${draft.dealPrice || draft.negotiationOffer}! Connect/sync Google Sheet to archive.`
+              : negStage === 3
+                ? `Stage 3 best-rate request sent in thread to ${outgoingToEmail}`
+                : `Stage ${negStage} negotiation offer (${draft.negotiationOffer}) sent in thread to ${outgoingToEmail}`
+            : `Email sent to ${outgoingToEmail}`
+        );
+        return 'sent';
+      }
+
+      const reason = res.error || 'Unknown Gmail API error';
+      if (res.authExpired) {
+        clearAccessToken();
+        accessTokenRef.current = null;
+        setAccessToken(null);
+      }
+
+      setDrafts((prev) =>
+        prev.map((d) =>
+          d.id === draft.id
+            ? { ...d, approvalStatus: 'Failed', errorReason: reason }
+            : d
+        )
+      );
+
+      const updatedSites = sitesRef.current.map((s) => {
+        if (s.id !== draft.siteId) return s;
+        if (draft.isNegotiation) {
+          return {
+            ...s,
+            remarks: `${s.remarks ? `${s.remarks} · ` : ''}Stage ${draft.negotiationStage || 1} negotiation send error: ${reason}`,
+          };
+        }
+        return {
+          ...s,
+          emailStatus: 'Failed' as const,
+          remarks: `${s.remarks ? `${s.remarks} · ` : ''}Gmail error: ${reason}`,
+        };
+      });
+      sitesRef.current = updatedSites;
+      setSites(updatedSites);
+      await syncSitesIfConnected(updatedSites);
       await addLog('Email Failed', draft.domainName, reason);
       showToast(`Failed to send to ${draft.toEmail}: ${reason}`, 'error');
+      return res.authExpired ? 'stop' : 'failed';
+    } catch (err) {
+      const reason =
+        err instanceof Error ? err.message : 'Unexpected error while sending email.';
+      setDrafts((prev) =>
+        prev.map((d) =>
+          d.id === draft.id
+            ? { ...d, approvalStatus: 'Failed', errorReason: reason }
+            : d
+        )
+      );
+      showToast(`Send error for ${draft.toEmail}: ${reason}`, 'error');
+      return 'failed';
+    } finally {
+      setSendingDraftId((cur) => (cur === draft.id ? null : cur));
     }
   };
 
-  const handleSendApprovedSingle = (draft: OutreachDraft) => {
+  const handleSendApprovedSingle = async (draft: OutreachDraft) => {
+    if (!accessTokenRef.current || !connectedGmailRef.current) {
+      await handleSignIn();
+      return;
+    }
+
     setConfirmState({
       open: true,
       title: `Send email to ${draft.domainName}?`,
-      description: `This will send a real email from ${connectedGmail} (${settings.senderName}) to ${draft.toEmail}.`,
+      description: `This will send a real email from ${connectedGmailRef.current} (${settingsRef.current.senderName}) to ${draft.toEmail}.`,
       details: [`To: ${draft.toEmail}`, `Subject: ${draft.subject}`],
       confirmLabel: 'Confirm & Send Email',
       tone: 'primary',
       onConfirm: async () => {
         setConfirmState((s) => ({ ...s, open: false }));
-        await executeSingleDraftSend(draft);
+        const latestDraft =
+          draftsRef.current.find((d) => d.id === draft.id) || draft;
+        await executeSingleDraftSend(latestDraft);
       },
     });
   };
 
-  const handleStartPacedQueue = () => {
-    const approved = drafts.filter((d) => d.approvalStatus === 'Approved');
+  const handleStartPacedQueue = async () => {
+    if (!accessTokenRef.current || !connectedGmailRef.current) {
+      await handleSignIn();
+      return;
+    }
+
+    const approved = draftsRef.current.filter(
+      (d) => d.approvalStatus === 'Approved'
+    );
     if (approved.length === 0) return;
 
     setConfirmState({
       open: true,
       title: `Start paced Gmail queue for ${approved.length} approved email(s)?`,
-      description: `Emails will be sent from ${connectedGmail} with random ${settings.minDelayMinutes}–${settings.maxDelayMinutes} minute gaps, respecting daily limits (${settings.dailyEmailLimit}/day PKT).`,
+      description: `Emails will be sent from ${connectedGmailRef.current} with random ${settingsRef.current.minDelayMinutes}–${settingsRef.current.maxDelayMinutes} minute gaps, respecting daily limits (${settingsRef.current.dailyEmailLimit}/day PKT).`,
       details: approved.map((d) => `${d.domainName} -> ${d.toEmail}`),
       confirmLabel: 'Start Paced Sending',
       tone: 'primary',
@@ -879,27 +1633,57 @@ export default function App() {
         setIsSendingQueue(true);
         stopQueueRef.current = false;
 
-        for (let i = 0; i < approved.length; i++) {
-          if (stopQueueRef.current) break;
-          await executeSingleDraftSend(approved[i]);
-          if (i < approved.length - 1 && !stopQueueRef.current) {
-            const minSec = settings.minDelayMinutes * 60;
-            const maxSec = settings.maxDelayMinutes * 60;
-            const waitSec =
-              Math.floor(Math.random() * (maxSec - minSec + 1)) + minSec;
-            for (let rem = waitSec; rem > 0; rem--) {
-              if (stopQueueRef.current) break;
-              setQueueCountdownSec(rem);
-              await new Promise((r) => setTimeout(r, 1000));
-            }
-            setQueueCountdownSec(null);
-          }
-        }
+        try {
+          for (let i = 0; i < approved.length; i++) {
+            if (stopQueueRef.current) break;
+            const latestDraft =
+              draftsRef.current.find((d) => d.id === approved[i].id) || approved[i];
+            if (latestDraft.approvalStatus !== 'Approved') continue;
 
-        setIsSendingQueue(false);
-        setQueueCountdownSec(null);
+            const outcome = await executeSingleDraftSend(latestDraft);
+            if (outcome === 'stop') break;
+
+            if (i < approved.length - 1 && !stopQueueRef.current) {
+              const curSettings = settingsRef.current;
+              const minSec = Math.max(1, curSettings.minDelayMinutes) * 60;
+              const maxSec = Math.max(minSec, curSettings.maxDelayMinutes * 60);
+              const waitSec =
+                Math.floor(Math.random() * (maxSec - minSec + 1)) + minSec;
+              for (let rem = waitSec; rem > 0; rem--) {
+                if (stopQueueRef.current) break;
+                setQueueCountdownSec(rem);
+                await new Promise((r) => setTimeout(r, 1000));
+              }
+              setQueueCountdownSec(null);
+            }
+          }
+        } finally {
+          setIsSendingQueue(false);
+          setQueueCountdownSec(null);
+        }
       },
     });
+  };
+
+  const handleRetryDraft = (draftId: string) => {
+    const target = drafts.find((d) => d.id === draftId);
+    setDrafts((prev) =>
+      prev.map((d) =>
+        d.id === draftId
+          ? { ...d, approvalStatus: 'Pending Approval', errorReason: undefined }
+          : d
+      )
+    );
+    if (target) {
+      setSites((prev) =>
+        prev.map((s) =>
+          s.id === target.siteId && s.emailStatus === 'Failed'
+            ? { ...s, emailStatus: 'Not Started' as const }
+            : s
+        )
+      );
+      showToast(`Moved ${target.domainName} back to the approval queue for retry.`);
+    }
   };
 
   const handleSkipDraft = async (draftId: string) => {
@@ -910,17 +1694,1124 @@ export default function App() {
       )
     );
     if (target) {
-      const nextSites = sites.map((s) =>
-        s.id === target.siteId
+      const nextSites = sites.map((s) => {
+        if (s.id !== target.siteId) return s;
+        if (target.isNegotiation) {
+          const stageNum = target.negotiationStage || 1;
+          const restoredStage =
+            stageNum === 4
+              ? ('Awaiting Final Approval' as const)
+              : stageNum === 3
+                ? ('Open for Stage 3' as const)
+                : stageNum === 2
+                  ? ('Awaiting Publisher Response' as const)
+                  : ('None' as const);
+          return {
+            ...s,
+            negotiationStage: restoredStage,
+            remarks: `${s.remarks ? `${s.remarks} · ` : ''}${stageNum === 4 ? 'Deal Confirmation' : `Stage ${stageNum} negotiation`} draft skipped`,
+          };
+        }
+        return {
+          ...s,
+          emailStatus: 'Pending Manual Action' as const,
+          remarks: `${s.remarks ? `${s.remarks} · ` : ''}Draft skipped by user`,
+        };
+      });
+      setSites(nextSites);
+      await addLog('Email Skipped', target.domainName, 'Draft skipped in approval queue.');
+    }
+  };
+
+  const hasExistingStage1Negotiation = (
+    site: WebsiteRow,
+    currentDrafts: OutreachDraft[]
+  ): boolean => {
+    if (
+      site.negotiationStage &&
+      site.negotiationStage !== 'None'
+    ) {
+      return true;
+    }
+    return currentDrafts.some(
+      (d) =>
+        d.isNegotiation &&
+        d.negotiationStage === 1 &&
+        (d.siteId === site.id ||
+          d.domainName.toLowerCase() === site.domainName.toLowerCase()) &&
+        d.approvalStatus !== 'Skipped' &&
+        d.approvalStatus !== 'Failed'
+    );
+  };
+
+  const createStage1NegotiationDraft = (site: WebsiteRow): OutreachDraft | null => {
+    const offer = calculateStage1Offer(site.quotedPrice);
+    if (!offer.valid) return null;
+    if (!isValidOutreachEmail(site.contactEmail).valid) return null;
+
+    const email = buildStage1NegotiationEmail(
+      offer.formattedOffer,
+      settingsRef.current.senderName,
+      site.originalEmailSubject
+    );
+    return {
+      id: `negotiation-s1-${site.id}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      siteId: site.id,
+      domainName: site.domainName,
+      toEmail: site.contactEmail,
+      country: site.country,
+      category: site.category,
+      language: 'en',
+      subject: email.subject,
+      body: email.body,
+      isFollowUp: false,
+      followUpNumber: 0,
+      isNegotiation: true,
+      negotiationStage: 1,
+      negotiationOffer: offer.formattedOffer,
+      threadId: site.gmailThreadId || undefined,
+      approvalStatus: 'Pending Approval',
+      createdAtPKT: formatPKTDateTime(new Date()),
+    };
+  };
+
+  const handleQueueStage1Negotiation = async (site: WebsiteRow) => {
+    if (site.optedOut) {
+      showToast(`${site.domainName} has opted out of outreach.`, 'error');
+      return;
+    }
+    if (!site.gmailThreadId) {
+      showToast(
+        `${site.domainName}: Original Gmail thread not found — manual review required.`,
+        'error'
+      );
+      return;
+    }
+    if (hasExistingStage1Negotiation(site, draftsRef.current)) {
+      showToast(
+        `Stage 1 negotiation already exists or was sent for ${site.domainName}.`,
+        'error'
+      );
+      return;
+    }
+    const draft = createStage1DraftWithValidation(site);
+    if (!draft) return;
+
+    setDrafts((prev) => [draft, ...prev]);
+    const nextSites = sitesRef.current.map((s) =>
+      s.id === site.id
+        ? {
+            ...s,
+            negotiationOffer: draft.negotiationOffer,
+            negotiationStage: 'Stage 1 — Initial Offer Queued' as const,
+          }
+        : s
+    );
+    sitesRef.current = nextSites;
+    setSites(nextSites);
+    await syncSitesIfConnected(nextSites);
+    await addLog(
+      'Negotiation Queued',
+      site.domainName,
+      `Queued Stage 1 offer (${draft.negotiationOffer} = 20% of ${site.quotedPrice}).`
+    );
+    setActiveTab('outreach');
+    showToast(
+      `Stage 1 offer (${draft.negotiationOffer}) queued for ${site.domainName}.`
+    );
+  };
+
+  const createStage1DraftWithValidation = (site: WebsiteRow): OutreachDraft | null => {
+    const offer = calculateStage1Offer(site.quotedPrice);
+    if (!offer.valid) {
+      showToast(
+        `Cannot calculate 20% offer for ${site.domainName}: invalid or missing quoted price ("${site.quotedPrice}").`,
+        'error'
+      );
+      return null;
+    }
+    if (!isValidOutreachEmail(site.contactEmail).valid) {
+      showToast(
+        `Cannot negotiate with ${site.domainName}: missing or invalid contact email.`,
+        'error'
+      );
+      return null;
+    }
+    if (!site.gmailThreadId) {
+      showToast(
+        `Cannot send Stage 1 to ${site.domainName}: original Gmail thread ID is missing (manual review required).`,
+        'error'
+      );
+      return null;
+    }
+    return createStage1NegotiationDraft(site);
+  };
+
+  const handleSendStage1Negotiation = async (site: WebsiteRow) => {
+    if (!accessTokenRef.current || !connectedGmailRef.current) {
+      await handleSignIn();
+      return;
+    }
+    if (site.optedOut) {
+      showToast(`${site.domainName} has opted out.`, 'error');
+      return;
+    }
+
+    // Check if there is an existing Queued/Pending/Approved Stage 1 draft we can reuse instead of duplicating
+    const existingPending = draftsRef.current.find(
+      (d) =>
+        d.isNegotiation &&
+        d.negotiationStage === 1 &&
+        (d.siteId === site.id ||
+          d.domainName.toLowerCase() === site.domainName.toLowerCase()) &&
+        (d.approvalStatus === 'Pending Approval' || d.approvalStatus === 'Approved')
+    );
+
+    if (
+      site.negotiationStage &&
+      site.negotiationStage !== 'None' &&
+      site.negotiationStage !== 'Stage 1 — Initial Offer Queued'
+    ) {
+      showToast(
+        `Duplicate prevented: Stage 1 offer was already sent or resolved for ${site.domainName}.`,
+        'error'
+      );
+      return;
+    }
+
+    const draftToSend = existingPending || createStage1DraftWithValidation(site);
+    if (!draftToSend) return;
+
+    setConfirmState({
+      open: true,
+      title: `Send Stage 1 Negotiation Offer to ${site.domainName}?`,
+      description: `Quoted Price: ${site.quotedPrice} → Initial Offer (20%): ${draftToSend.negotiationOffer}. Reply will be sent in the original Gmail thread from ${connectedGmailRef.current} to ${draftToSend.toEmail}.`,
+      details: [
+        `Thread Reply Subject: ${draftToSend.subject}`,
+        `Initial Offer (20%): ${draftToSend.negotiationOffer}`,
+        draftToSend.body,
+      ],
+      confirmLabel: `Send ${draftToSend.negotiationOffer} Offer`,
+      tone: 'primary',
+      onConfirm: async () => {
+        setConfirmState((s) => ({ ...s, open: false }));
+        if (!existingPending) {
+          setDrafts((prev) => [draftToSend, ...prev]);
+          draftsRef.current = [draftToSend, ...draftsRef.current];
+        }
+        await executeSingleDraftSend(draftToSend);
+      },
+    });
+  };
+
+  const handleRunAutoStage1All = async () => {
+    if (!accessTokenRef.current || !connectedGmailRef.current) {
+      await handleSignIn();
+      return;
+    }
+
+    const candidates = sitesRef.current.filter((s) => {
+      if (s.optedOut) return false;
+      if (s.negotiationStage && s.negotiationStage !== 'None') return false;
+      if (!s.quotedPrice.trim()) return false;
+      if (!s.gmailThreadId) return false;
+      if (!calculateStage1Offer(s.quotedPrice).valid) return false;
+      if (!isValidOutreachEmail(s.contactEmail).valid) return false;
+      if (hasExistingStage1Negotiation(s, draftsRef.current)) return false;
+      return true;
+    });
+
+    if (candidates.length === 0) {
+      showToast(
+        'No eligible quoted sites pending Stage 1 negotiation (already sent, missing thread, or missing quote/email).'
+      );
+      return;
+    }
+
+    const prepared = candidates
+      .map((s) => ({ site: s, draft: createStage1NegotiationDraft(s) }))
+      .filter((item): item is { site: WebsiteRow; draft: OutreachDraft } =>
+        Boolean(item.draft)
+      );
+
+    setConfirmState({
+      open: true,
+      title: `Send Stage 1 Negotiation (20% Offer) to ${prepared.length} publisher(s)?`,
+      description: `Each email replies within the original Gmail thread using 20% of the publisher's quoted price in matching currency.`,
+      details: prepared.map(
+        ({ site, draft }) =>
+          `${site.domainName}: Quoted ${site.quotedPrice} → Stage 1 Offer ${draft.negotiationOffer} (${draft.toEmail})`
+      ),
+      confirmLabel: `Send ${prepared.length} Stage 1 Offer(s)`,
+      tone: 'primary',
+      onConfirm: async () => {
+        setConfirmState((s) => ({ ...s, open: false }));
+        let sentCount = 0;
+        for (const { draft } of prepared) {
+          setDrafts((prev) => [draft, ...prev]);
+          draftsRef.current = [draft, ...draftsRef.current];
+          const outcome = await executeSingleDraftSend(draft);
+          if (outcome === 'sent') sentCount++;
+          if (outcome === 'stop') break;
+        }
+        showToast(`Stage 1 negotiation completed: ${sentCount} offer(s) sent.`);
+      },
+    });
+  };
+
+  const isStage2EligibleStage = (site: WebsiteRow): boolean => {
+    const stage = site.negotiationStage;
+    if (site.negotiationStage2SentAtPKT) return false;
+    return (
+      stage === 'Awaiting Publisher Response' ||
+      stage === 'Counteroffer Received' ||
+      stage === 'Stage 1 — Response Received'
+    );
+  };
+
+  const hasExistingStage2Negotiation = (
+    site: WebsiteRow,
+    currentDrafts: OutreachDraft[]
+  ): boolean => {
+    if (
+      site.negotiationStage2SentAtPKT ||
+      site.negotiationStage === 'Stage 2 — Second Offer Queued' ||
+      site.negotiationStage === 'Stage 2 — Offer Sent (35%)' ||
+      site.negotiationStage === 'Stage 2 — Second Offer Sent (35%)' ||
+      site.negotiationStage === 'Stage 3 — Best Rate Queued' ||
+      site.negotiationStage === 'Stage 3 — Best Rate Requested' ||
+      site.negotiationStage === 'Deal Confirmation Queued' ||
+      site.negotiationStage === 'Deal Confirmed' ||
+      site.negotiationStage === 'Negotiation Rejected' ||
+      site.negotiationStage === 'Manual Review Required' ||
+      site.negotiationStage === 'Accepted' ||
+      site.negotiationStage === 'Open for Stage 3' ||
+      site.negotiationStage === 'Awaiting Final Approval' ||
+      site.negotiationStage === 'Negotiation Completed' ||
+      site.negotiationStage === 'Not Completed' ||
+      site.negotiationStage === 'Finalized'
+    ) {
+      return true;
+    }
+    return currentDrafts.some(
+      (d) =>
+        d.isNegotiation &&
+        d.negotiationStage === 2 &&
+        (d.siteId === site.id ||
+          d.domainName.toLowerCase() === site.domainName.toLowerCase()) &&
+        d.approvalStatus !== 'Skipped' &&
+        d.approvalStatus !== 'Failed'
+    );
+  };
+
+  const createStage2NegotiationDraft = (site: WebsiteRow): OutreachDraft | null => {
+    // Always calculate Stage 2 at 35% of the publisher's ORIGINAL quoted price
+    const offer = calculateStage2Offer(site.quotedPrice);
+    if (!offer.valid) return null;
+    if (!isValidOutreachEmail(site.contactEmail).valid) return null;
+
+    const email = buildStage2NegotiationEmail(
+      offer.formattedOffer,
+      settingsRef.current.senderName,
+      site.originalEmailSubject
+    );
+    return {
+      id: `negotiation-s2-${site.id}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      siteId: site.id,
+      domainName: site.domainName,
+      toEmail: site.contactEmail,
+      country: site.country,
+      category: site.category,
+      language: 'en',
+      subject: email.subject,
+      body: email.body,
+      isFollowUp: false,
+      followUpNumber: 0,
+      isNegotiation: true,
+      negotiationStage: 2,
+      negotiationOffer: offer.formattedOffer,
+      threadId: site.gmailThreadId || undefined,
+      approvalStatus: 'Pending Approval',
+      createdAtPKT: formatPKTDateTime(new Date()),
+    };
+  };
+
+  const createStage2DraftWithValidation = (site: WebsiteRow): OutreachDraft | null => {
+    const offer = calculateStage2Offer(site.quotedPrice);
+    if (!offer.valid) {
+      showToast(
+        `Cannot calculate 35% Stage 2 offer for ${site.domainName}: missing or invalid original quote ("${site.quotedPrice}").`,
+        'error'
+      );
+      return null;
+    }
+    if (!isValidOutreachEmail(site.contactEmail).valid) {
+      showToast(
+        `Cannot send Stage 2 offer to ${site.domainName}: missing or invalid contact email.`,
+        'error'
+      );
+      return null;
+    }
+    if (!site.gmailThreadId) {
+      showToast(
+        `Cannot send Stage 2 to ${site.domainName}: original Gmail thread ID is missing (manual review required).`,
+        'error'
+      );
+      return null;
+    }
+    return createStage2NegotiationDraft(site);
+  };
+
+  const handleQueueStage2Negotiation = async (site: WebsiteRow) => {
+    if (site.optedOut) {
+      showToast(`${site.domainName} has opted out of outreach.`, 'error');
+      return;
+    }
+    if (
+      site.negotiationStage === 'Accepted' ||
+      site.negotiationStage === 'Deal Confirmed' ||
+      site.negotiationStage === 'Awaiting Final Approval' ||
+      site.negotiationOutcome === 'Accepted' ||
+      site.negotiationOutcome === 'Deal Confirmed' ||
+      site.negotiationOutcome === 'Negotiation Completed'
+    ) {
+      showToast(
+        `Stage 1 offer was already accepted by ${site.domainName}; Stage 2 is not needed.`,
+        'error'
+      );
+      return;
+    }
+    if (hasExistingStage2Negotiation(site, draftsRef.current)) {
+      showToast(
+        `Stage 2 negotiation already queued, sent, or completed for ${site.domainName}.`,
+        'error'
+      );
+      return;
+    }
+    const draft = createStage2DraftWithValidation(site);
+    if (!draft) return;
+
+    setDrafts((prev) => [draft, ...prev]);
+    const nextSites = sitesRef.current.map((s) =>
+      s.id === site.id
+        ? {
+            ...s,
+            negotiationStage2Offer: draft.negotiationOffer,
+            negotiationStage: 'Stage 2 — Second Offer Queued' as const,
+            negotiationOutcome: 'In Progress' as const,
+          }
+        : s
+    );
+    sitesRef.current = nextSites;
+    setSites(nextSites);
+    await syncSitesIfConnected(nextSites);
+    await addLog(
+      'Negotiation Queued',
+      site.domainName,
+      `Queued Stage 2 offer (${draft.negotiationOffer} = 35% of original quote ${site.quotedPrice}).`
+    );
+    setActiveTab('outreach');
+    showToast(
+      `Stage 2 offer (${draft.negotiationOffer}) queued for ${site.domainName}.`
+    );
+  };
+
+  const handleSendStage2Negotiation = async (site: WebsiteRow) => {
+    if (!accessTokenRef.current || !connectedGmailRef.current) {
+      await handleSignIn();
+      return;
+    }
+    if (site.optedOut) {
+      showToast(`${site.domainName} has opted out.`, 'error');
+      return;
+    }
+    if (
+      site.negotiationStage === 'Accepted' ||
+      site.negotiationStage === 'Deal Confirmed' ||
+      site.negotiationStage === 'Awaiting Final Approval' ||
+      site.negotiationOutcome === 'Accepted' ||
+      site.negotiationOutcome === 'Deal Confirmed' ||
+      site.negotiationOutcome === 'Negotiation Completed'
+    ) {
+      showToast(
+        `Stage 1 offer was already accepted by ${site.domainName}; Stage 2 cannot be sent.`,
+        'error'
+      );
+      return;
+    }
+
+    const existingPending = draftsRef.current.find(
+      (d) =>
+        d.isNegotiation &&
+        d.negotiationStage === 2 &&
+        (d.siteId === site.id ||
+          d.domainName.toLowerCase() === site.domainName.toLowerCase()) &&
+        (d.approvalStatus === 'Pending Approval' || d.approvalStatus === 'Approved')
+    );
+
+    if (
+      site.negotiationStage2SentAtPKT ||
+      site.negotiationStage === 'Stage 2 — Offer Sent (35%)' ||
+      site.negotiationStage === 'Stage 2 — Second Offer Sent (35%)' ||
+      site.negotiationStage === 'Open for Stage 3' ||
+      site.negotiationStage === 'Stage 3 — Best Rate Requested' ||
+      draftsRef.current.some(
+        (d) =>
+          d.isNegotiation &&
+          d.negotiationStage === 2 &&
+          (d.siteId === site.id ||
+            d.domainName.toLowerCase() === site.domainName.toLowerCase()) &&
+          d.approvalStatus === 'Sent'
+      )
+    ) {
+      showToast(
+        `Duplicate prevented: Stage 2 offer was already sent to ${site.domainName}.`,
+        'error'
+      );
+      return;
+    }
+
+    const draftToSend = existingPending || createStage2DraftWithValidation(site);
+    if (!draftToSend) return;
+
+    setConfirmState({
+      open: true,
+      title: `Send Stage 2 Negotiation Offer to ${site.domainName}?`,
+      description: `Original Quote: ${site.quotedPrice} → Stage 2 Offer (35%): ${draftToSend.negotiationOffer}. Reply will be sent in the original Gmail thread from ${connectedGmailRef.current} to ${draftToSend.toEmail}.`,
+      details: [
+        `Thread Reply Subject: ${draftToSend.subject}`,
+        `Stage 2 Offer (35% of original quote): ${draftToSend.negotiationOffer}`,
+        site.publisherCounteroffer
+          ? `Publisher Counteroffer: ${site.publisherCounteroffer}`
+          : '',
+        draftToSend.body,
+      ].filter(Boolean),
+      confirmLabel: `Send ${draftToSend.negotiationOffer} Stage 2 Offer`,
+      tone: 'primary',
+      onConfirm: async () => {
+        setConfirmState((s) => ({ ...s, open: false }));
+        if (!existingPending) {
+          setDrafts((prev) => [draftToSend, ...prev]);
+          draftsRef.current = [draftToSend, ...draftsRef.current];
+        }
+        await executeSingleDraftSend(draftToSend);
+      },
+    });
+  };
+
+  const handleRunAutoStage2All = async () => {
+    if (!accessTokenRef.current || !connectedGmailRef.current) {
+      await handleSignIn();
+      return;
+    }
+
+    const candidates = sitesRef.current.filter((s) => {
+      if (s.optedOut) return false;
+      if (!isStage2EligibleStage(s)) return false;
+      if (!s.quotedPrice.trim()) return false;
+      if (!s.gmailThreadId) return false;
+      if (!calculateStage2Offer(s.quotedPrice).valid) return false;
+      if (!isValidOutreachEmail(s.contactEmail).valid) return false;
+      if (hasExistingStage2Negotiation(s, draftsRef.current)) return false;
+      return true;
+    });
+
+    if (candidates.length === 0) {
+      showToast(
+        'No eligible sites awaiting Stage 2 (35%) negotiation.'
+      );
+      return;
+    }
+
+    const prepared = candidates
+      .map((s) => ({ site: s, draft: createStage2NegotiationDraft(s) }))
+      .filter((item): item is { site: WebsiteRow; draft: OutreachDraft } =>
+        Boolean(item.draft)
+      );
+
+    setConfirmState({
+      open: true,
+      title: `Send Stage 2 Negotiation (35% Offer) to ${prepared.length} publisher(s)?`,
+      description: `Each reply is sent inside the original Gmail thread using 35% of the publisher's ORIGINAL quoted price in matching currency.`,
+      details: prepared.map(
+        ({ site, draft }) =>
+          `${site.domainName}: Original Quote ${site.quotedPrice} → Stage 2 Offer ${draft.negotiationOffer} (${draft.toEmail})`
+      ),
+      confirmLabel: `Send ${prepared.length} Stage 2 Offer(s)`,
+      tone: 'primary',
+      onConfirm: async () => {
+        setConfirmState((s) => ({ ...s, open: false }));
+        let sentCount = 0;
+        for (const { draft } of prepared) {
+          setDrafts((prev) => [draft, ...prev]);
+          draftsRef.current = [draft, ...draftsRef.current];
+          const outcome = await executeSingleDraftSend(draft);
+          if (outcome === 'sent') sentCount++;
+          if (outcome === 'stop') break;
+        }
+        showToast(`Stage 2 negotiation completed: ${sentCount} offer(s) sent.`);
+      },
+    });
+  };
+
+  const isStage3EligibleStage = (site: WebsiteRow): boolean => {
+    const stage = site.negotiationStage;
+    if (site.negotiationStage3SentAtPKT) return false;
+    if (
+      stage === 'Accepted' ||
+      stage === 'Deal Confirmed' ||
+      stage === 'Awaiting Final Approval' ||
+      stage === 'Negotiation Rejected'
+    ) {
+      return false;
+    }
+    return (
+      stage === 'Open for Stage 3' ||
+      (Boolean(site.negotiationStage2SentAtPKT) &&
+        (stage === 'Awaiting Publisher Response' || stage === 'Counteroffer Received'))
+    );
+  };
+
+  const hasExistingStage3Negotiation = (
+    site: WebsiteRow,
+    currentDrafts: OutreachDraft[]
+  ): boolean => {
+    if (
+      site.negotiationStage3SentAtPKT ||
+      site.negotiationStage === 'Stage 3 — Best Rate Queued' ||
+      site.negotiationStage === 'Stage 3 — Best Rate Requested' ||
+      site.negotiationStage === 'Deal Confirmation Queued' ||
+      site.negotiationStage === 'Deal Confirmed' ||
+      site.negotiationStage === 'Negotiation Rejected' ||
+      site.negotiationStage === 'Accepted' ||
+      site.negotiationStage === 'Awaiting Final Approval' ||
+      site.negotiationStage === 'Negotiation Completed' ||
+      site.negotiationStage === 'Finalized'
+    ) {
+      return true;
+    }
+    return currentDrafts.some(
+      (d) =>
+        d.isNegotiation &&
+        d.negotiationStage === 3 &&
+        (d.siteId === site.id ||
+          d.domainName.toLowerCase() === site.domainName.toLowerCase()) &&
+        d.approvalStatus !== 'Skipped' &&
+        d.approvalStatus !== 'Failed'
+    );
+  };
+
+  const createStage3NegotiationDraft = (site: WebsiteRow): OutreachDraft | null => {
+    if (!isValidOutreachEmail(site.contactEmail).valid) return null;
+    const email = buildStage3NegotiationEmail(
+      settingsRef.current.senderName,
+      site.originalEmailSubject
+    );
+    return {
+      id: `negotiation-s3-${site.id}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      siteId: site.id,
+      domainName: site.domainName,
+      toEmail: site.contactEmail,
+      country: site.country,
+      category: site.category,
+      language: 'en',
+      subject: email.subject,
+      body: email.body,
+      isFollowUp: false,
+      followUpNumber: 0,
+      isNegotiation: true,
+      negotiationStage: 3,
+      negotiationOffer: 'Best Discounted Rate',
+      threadId: site.gmailThreadId || undefined,
+      approvalStatus: 'Pending Approval',
+      createdAtPKT: formatPKTDateTime(new Date()),
+    };
+  };
+
+  const createStage3DraftWithValidation = (site: WebsiteRow): OutreachDraft | null => {
+    if (!isValidOutreachEmail(site.contactEmail).valid) {
+      showToast(
+        `Cannot request Stage 3 best rate from ${site.domainName}: missing or invalid contact email.`,
+        'error'
+      );
+      return null;
+    }
+    if (!site.gmailThreadId) {
+      showToast(
+        `Cannot send Stage 3 to ${site.domainName}: original Gmail thread ID is missing (manual review required).`,
+        'error'
+      );
+      return null;
+    }
+    return createStage3NegotiationDraft(site);
+  };
+
+  const handleQueueStage3Negotiation = async (site: WebsiteRow) => {
+    if (site.optedOut) {
+      showToast(`${site.domainName} has opted out of outreach.`, 'error');
+      return;
+    }
+    if (
+      site.negotiationStage === 'Accepted' ||
+      site.negotiationStage === 'Deal Confirmed' ||
+      site.negotiationStage === 'Awaiting Final Approval'
+    ) {
+      showToast(
+        `Offer was already accepted for ${site.domainName}; Stage 3 is not needed.`,
+        'error'
+      );
+      return;
+    }
+    if (hasExistingStage3Negotiation(site, draftsRef.current)) {
+      showToast(
+        `Stage 3 best-rate request was already queued, sent, or resolved for ${site.domainName}.`,
+        'error'
+      );
+      return;
+    }
+    const draft = createStage3DraftWithValidation(site);
+    if (!draft) return;
+
+    setDrafts((prev) => [draft, ...prev]);
+    const nextSites = sitesRef.current.map((s) =>
+      s.id === site.id
+        ? {
+            ...s,
+            negotiationStage: 'Stage 3 — Best Rate Queued' as const,
+            negotiationOutcome: 'In Progress' as const,
+          }
+        : s
+    );
+    sitesRef.current = nextSites;
+    setSites(nextSites);
+    await syncSitesIfConnected(nextSites);
+    await addLog(
+      'Negotiation Queued',
+      site.domainName,
+      `Queued Stage 3 request asking for best discounted rate.`
+    );
+    setActiveTab('outreach');
+    showToast(`Stage 3 best-rate request queued for ${site.domainName}.`);
+  };
+
+  const handleSendStage3Negotiation = async (site: WebsiteRow) => {
+    if (!accessTokenRef.current || !connectedGmailRef.current) {
+      await handleSignIn();
+      return;
+    }
+    if (site.optedOut) {
+      showToast(`${site.domainName} has opted out.`, 'error');
+      return;
+    }
+    if (
+      site.negotiationStage === 'Accepted' ||
+      site.negotiationStage === 'Deal Confirmed' ||
+      site.negotiationStage === 'Awaiting Final Approval'
+    ) {
+      showToast(
+        `Offer already accepted for ${site.domainName}; Stage 3 cannot be sent.`,
+        'error'
+      );
+      return;
+    }
+
+    const existingPending = draftsRef.current.find(
+      (d) =>
+        d.isNegotiation &&
+        d.negotiationStage === 3 &&
+        (d.siteId === site.id ||
+          d.domainName.toLowerCase() === site.domainName.toLowerCase()) &&
+        (d.approvalStatus === 'Pending Approval' || d.approvalStatus === 'Approved')
+    );
+
+    if (
+      site.negotiationStage3SentAtPKT ||
+      site.negotiationStage === 'Stage 3 — Best Rate Requested' ||
+      draftsRef.current.some(
+        (d) =>
+          d.isNegotiation &&
+          d.negotiationStage === 3 &&
+          (d.siteId === site.id ||
+            d.domainName.toLowerCase() === site.domainName.toLowerCase()) &&
+          d.approvalStatus === 'Sent'
+      )
+    ) {
+      showToast(
+        `Duplicate prevented: Stage 3 best-rate request was already sent to ${site.domainName}.`,
+        'error'
+      );
+      return;
+    }
+
+    const draftToSend = existingPending || createStage3DraftWithValidation(site);
+    if (!draftToSend) return;
+
+    setConfirmState({
+      open: true,
+      title: `Send Stage 3 Best Discounted Rate Request to ${site.domainName}?`,
+      description: `Asks the publisher for their best discounted rate inside the existing Gmail thread without increasing the offer to a fixed percentage.`,
+      details: [
+        `Thread Reply Subject: ${draftToSend.subject}`,
+        site.publisherCounteroffer
+          ? `Last Counteroffer: ${site.publisherCounteroffer}`
+          : '',
+        draftToSend.body,
+      ].filter(Boolean),
+      confirmLabel: 'Send Stage 3 Request',
+      tone: 'primary',
+      onConfirm: async () => {
+        setConfirmState((s) => ({ ...s, open: false }));
+        if (!existingPending) {
+          setDrafts((prev) => [draftToSend, ...prev]);
+          draftsRef.current = [draftToSend, ...draftsRef.current];
+        }
+        await executeSingleDraftSend(draftToSend);
+      },
+    });
+  };
+
+  const handleRunAutoStage3All = async () => {
+    if (!accessTokenRef.current || !connectedGmailRef.current) {
+      await handleSignIn();
+      return;
+    }
+
+    const candidates = sitesRef.current.filter((s) => {
+      if (s.optedOut) return false;
+      if (!isStage3EligibleStage(s)) return false;
+      if (!s.gmailThreadId) return false;
+      if (!isValidOutreachEmail(s.contactEmail).valid) return false;
+      if (hasExistingStage3Negotiation(s, draftsRef.current)) return false;
+      return true;
+    });
+
+    if (candidates.length === 0) {
+      showToast('No eligible sites awaiting Stage 3 best-rate request.');
+      return;
+    }
+
+    const prepared = candidates
+      .map((s) => ({ site: s, draft: createStage3NegotiationDraft(s) }))
+      .filter((item): item is { site: WebsiteRow; draft: OutreachDraft } =>
+        Boolean(item.draft)
+      );
+
+    setConfirmState({
+      open: true,
+      title: `Send Stage 3 Best Rate Request to ${prepared.length} publisher(s)?`,
+      description: `Replies inside each original Gmail thread asking for their best discounted rate for long-term cooperation.`,
+      details: prepared.map(
+        ({ site, draft }) =>
+          `${site.domainName}: Original Quote ${site.quotedPrice || 'N/A'} (${draft.toEmail})`
+      ),
+      confirmLabel: `Send ${prepared.length} Stage 3 Request(s)`,
+      tone: 'primary',
+      onConfirm: async () => {
+        setConfirmState((s) => ({ ...s, open: false }));
+        let sentCount = 0;
+        for (const { draft } of prepared) {
+          setDrafts((prev) => [draft, ...prev]);
+          draftsRef.current = [draft, ...draftsRef.current];
+          const outcome = await executeSingleDraftSend(draft);
+          if (outcome === 'sent') sentCount++;
+          if (outcome === 'stop') break;
+        }
+        showToast(`Stage 3 requests completed: ${sentCount} sent.`);
+      },
+    });
+  };
+
+  const hasExistingDealConfirmation = (
+    site: WebsiteRow,
+    currentDrafts: OutreachDraft[]
+  ): boolean => {
+    if (
+      site.dealConfirmedAtPKT ||
+      site.negotiationStage === 'Deal Confirmation Queued' ||
+      site.negotiationStage === 'Deal Confirmed' ||
+      site.negotiationStage === 'Finalized'
+    ) {
+      return true;
+    }
+    return currentDrafts.some(
+      (d) =>
+        d.isNegotiation &&
+        d.negotiationStage === 4 &&
+        (d.siteId === site.id ||
+          d.domainName.toLowerCase() === site.domainName.toLowerCase()) &&
+        d.approvalStatus !== 'Skipped' &&
+        d.approvalStatus !== 'Failed'
+    );
+  };
+
+  const createDealConfirmationDraft = (
+    site: WebsiteRow,
+    dealPrice: string
+  ): OutreachDraft | null => {
+    const cleanPrice = (dealPrice || '').trim();
+    if (!cleanPrice || parseNegotiationAmount(cleanPrice) === null) return null;
+    if (!isValidOutreachEmail(site.contactEmail).valid) return null;
+
+    const email = buildDealConfirmationEmail(
+      cleanPrice,
+      site.domainName,
+      settingsRef.current.senderName,
+      site.originalEmailSubject
+    );
+    return {
+      id: `negotiation-s4-${site.id}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      siteId: site.id,
+      domainName: site.domainName,
+      toEmail: site.contactEmail,
+      country: site.country,
+      category: site.category,
+      language: 'en',
+      subject: email.subject,
+      body: email.body,
+      isFollowUp: false,
+      followUpNumber: 0,
+      isNegotiation: true,
+      negotiationStage: 4,
+      negotiationOffer: cleanPrice,
+      dealPrice: cleanPrice,
+      threadId: site.gmailThreadId || undefined,
+      approvalStatus: 'Pending Approval',
+      createdAtPKT: formatPKTDateTime(new Date()),
+    };
+  };
+
+  const handleQueueDealConfirmation = async (
+    site: WebsiteRow,
+    customDealPrice?: string
+  ) => {
+    if (site.optedOut) {
+      showToast(`${site.domainName} has opted out of outreach.`, 'error');
+      return;
+    }
+    if (hasExistingDealConfirmation(site, draftsRef.current)) {
+      showToast(`Deal Confirmation already queued or sent for ${site.domainName}.`, 'error');
+      return;
+    }
+    const resolvedPrice = (
+      customDealPrice ||
+      site.finalPrice ||
+      site.negotiationStage3Rate ||
+      site.publisherCounteroffer ||
+      ''
+    ).trim();
+    if (!resolvedPrice || parseNegotiationAmount(resolvedPrice) === null) {
+      showToast(
+        `Cannot queue Deal Confirmation for ${site.domainName}: no mutually agreed Deal Price specified.`,
+        'error'
+      );
+      return;
+    }
+    if (!site.gmailThreadId) {
+      showToast(
+        `Cannot send Deal Confirmation to ${site.domainName}: original Gmail thread ID missing (manual review required).`,
+        'error'
+      );
+      return;
+    }
+    const draft = createDealConfirmationDraft(site, resolvedPrice);
+    if (!draft) return;
+
+    setDrafts((prev) => [draft, ...prev]);
+    const nextSites = sitesRef.current.map((s) =>
+      s.id === site.id
+        ? {
+            ...s,
+            finalPrice: resolvedPrice,
+            negotiationStage: 'Deal Confirmation Queued' as const,
+          }
+        : s
+    );
+    sitesRef.current = nextSites;
+    setSites(nextSites);
+    await syncSitesIfConnected(nextSites);
+    await addLog(
+      'Negotiation Queued',
+      site.domainName,
+      `Queued Deal Confirmation at ${resolvedPrice} (Do-follow, PayPal/Payoneer).`
+    );
+    setActiveTab('outreach');
+    showToast(`Deal Confirmation (${resolvedPrice}) queued for ${site.domainName}.`);
+  };
+
+  const handleSendDealConfirmation = async (
+    site: WebsiteRow,
+    customDealPrice?: string
+  ) => {
+    if (!accessTokenRef.current || !connectedGmailRef.current) {
+      await handleSignIn();
+      return;
+    }
+    if (site.optedOut) {
+      showToast(`${site.domainName} has opted out.`, 'error');
+      return;
+    }
+    if (
+      site.dealConfirmedAtPKT ||
+      site.negotiationStage === 'Deal Confirmed' ||
+      draftsRef.current.some(
+        (d) =>
+          d.isNegotiation &&
+          d.negotiationStage === 4 &&
+          (d.siteId === site.id ||
+            d.domainName.toLowerCase() === site.domainName.toLowerCase()) &&
+          d.approvalStatus === 'Sent'
+      )
+    ) {
+      showToast(
+        `Duplicate prevented: Deal Confirmation already sent to ${site.domainName}.`,
+        'error'
+      );
+      return;
+    }
+
+    const resolvedPrice = (
+      customDealPrice ||
+      site.finalPrice ||
+      site.negotiationStage3Rate ||
+      site.publisherCounteroffer ||
+      ''
+    ).trim();
+    if (!resolvedPrice || parseNegotiationAmount(resolvedPrice) === null) {
+      showToast(
+        `Specify or approve an agreed Deal Price before sending Deal Confirmation to ${site.domainName}.`,
+        'error'
+      );
+      return;
+    }
+    if (!site.gmailThreadId) {
+      showToast(
+        `Cannot send Deal Confirmation to ${site.domainName}: original Gmail thread ID missing (manual review required).`,
+        'error'
+      );
+      return;
+    }
+
+    const existingPending = draftsRef.current.find(
+      (d) =>
+        d.isNegotiation &&
+        d.negotiationStage === 4 &&
+        (d.siteId === site.id ||
+          d.domainName.toLowerCase() === site.domainName.toLowerCase()) &&
+        (d.approvalStatus === 'Pending Approval' || d.approvalStatus === 'Approved')
+    );
+
+    const draftToSend =
+      existingPending || createDealConfirmationDraft(site, resolvedPrice);
+    if (!draftToSend) return;
+
+    setConfirmState({
+      open: true,
+      title: `Confirm Deal & Send Confirmation Email to ${site.domainName}?`,
+      description: `Agreed Deal Price: ${resolvedPrice} (Original Quote: ${site.quotedPrice || 'N/A'}). Confirms do-follow backlink on ${site.domainName}, PayPal/Payoneer payment on live link, and requests a sample post + WhatsApp in the existing Gmail thread.`,
+      details: [
+        `Thread Reply Subject: ${draftToSend.subject}`,
+        `Mutually Agreed Price: ${resolvedPrice}`,
+        draftToSend.body,
+      ],
+      confirmLabel: `Confirm Deal (${resolvedPrice}) & Send`,
+      tone: 'primary',
+      onConfirm: async () => {
+        setConfirmState((s) => ({ ...s, open: false }));
+        if (!existingPending) {
+          setDrafts((prev) => [draftToSend, ...prev]);
+          draftsRef.current = [draftToSend, ...draftsRef.current];
+        }
+        await executeSingleDraftSend(draftToSend);
+      },
+    });
+  };
+
+  const handleMarkNegotiationRejected = async (site: WebsiteRow) => {
+    const nowPKT = formatPKTDateTime(new Date());
+    const nextSites = sitesRef.current.map((s) =>
+      s.id === site.id
+        ? {
+            ...s,
+            negotiationStage: 'Negotiation Rejected' as const,
+            negotiationOutcome: 'Negotiation Rejected' as const,
+            dealStatus: 'Negotiation Rejected',
+            finalPrice: '',
+            remarks: `${s.remarks ? `${s.remarks} · ` : ''}Negotiation rejected on ${nowPKT}`,
+          }
+        : s
+    );
+    sitesRef.current = nextSites;
+    setSites(nextSites);
+    await syncSitesIfConnected(nextSites);
+    await addLog(
+      'Negotiation Reply',
+      site.domainName,
+      'Marked negotiation as Negotiation Rejected.'
+    );
+    showToast(`Marked ${site.domainName} as Negotiation Rejected.`);
+  };
+
+  const handleArchiveVerifiedDeal = async (site: WebsiteRow) => {
+    const token = accessTokenRef.current;
+    const cfg = sheetConfigRef.current;
+    if (!token) {
+      await handleSignIn();
+      return;
+    }
+    if (!cfg.spreadsheetId) {
+      setImportOpen(true);
+      showToast('Connect a Google Sheet first to verify & archive this deal.', 'error');
+      return;
+    }
+
+    const res = await verifyAndArchiveDealInSpreadsheet(
+      token,
+      cfg.spreadsheetId,
+      cfg,
+      site,
+      sitesRef.current
+    );
+    if (res.verified) {
+      const nowPKT = formatPKTDateTime(new Date());
+      const nextSites = sitesRef.current.map((s) =>
+        s.id === site.id
           ? {
               ...s,
-              emailStatus: 'Pending Manual Action' as const,
-              remarks: `${s.remarks ? `${s.remarks} · ` : ''}Draft skipped by user`,
+              negotiationStage: 'Spreadsheet Archived' as const,
+              negotiationOutcome: 'Spreadsheet Archived' as const,
+              dealStatus: 'Spreadsheet Archived',
+              spreadsheetVerifiedAtPKT: nowPKT,
+              spreadsheetSyncError: '',
+              remarks: `${s.remarks ? `${s.remarks} · ` : ''}Verified & archived in Google Sheets on ${nowPKT}`,
             }
           : s
       );
+      sitesRef.current = nextSites;
       setSites(nextSites);
-      await addLog('Email Skipped', target.domainName, 'Draft skipped in approval queue.');
+      await addLog(
+        'Deal Archived',
+        site.domainName,
+        `Verified deal in Final Results & Outreach Master in Google Sheets and removed ${site.domainName} from active negotiations.`
+      );
+      showToast(
+        `${site.domainName} verified in Google Sheets and removed from active negotiations.`
+      );
+    } else {
+      const nextSites = sitesRef.current.map((s) =>
+        s.id === site.id
+          ? {
+              ...s,
+              spreadsheetSyncError:
+                res.error || 'Spreadsheet verification failed.',
+            }
+          : s
+      );
+      sitesRef.current = nextSites;
+      setSites(nextSites);
+      showToast(
+        `Spreadsheet verification failed for ${site.domainName}: ${res.error}`,
+        'error'
+      );
     }
   };
 
@@ -945,9 +2836,127 @@ export default function App() {
       );
 
       const classifiedItems: GmailReplyItem[] = [];
-      let nextSites = [...sites];
+      let nextSites = [...sitesRef.current];
+      const existingRepliesByMsgId = new Map(
+        replies.map((r) => [r.messageId, r])
+      );
+      const stage2EligibleFromSync = new Set<string>();
+      const stage3EligibleFromSync = new Set<string>();
+      const dealConfirmEligibleFromSync = new Set<string>();
 
       for (const raw of rawReplies) {
+        const targetSite = nextSites.find((s) => s.id === raw.siteId);
+        const isAlreadyProcessedMessage =
+          Boolean(targetSite?.lastIncomingMessageId) &&
+          targetSite?.lastIncomingMessageId === raw.messageId;
+
+        if (isAlreadyProcessedMessage) {
+          if (
+            raw.allMessages &&
+            raw.allMessages.length > 0 &&
+            (!targetSite?.emailHistory ||
+              targetSite.emailHistory.length < raw.allMessages.length)
+          ) {
+            const threadEntries: EmailHistoryEntry[] = raw.allMessages.map((m) => ({
+              id: m.messageId,
+              direction: m.direction,
+              stageLabel: detectStageLabelFromEmail(m.direction, m.bodyText, m.subject),
+              fromEmail: m.fromEmail,
+              toEmail: m.toEmail,
+              subject: m.subject,
+              body: m.bodyText,
+              timestampPKT: m.receivedAtPKT,
+              threadId: raw.threadId,
+            }));
+            const incomingTextEntries = raw.allMessages
+              .filter((m) => m.direction === 'Incoming')
+              .map(
+                (m) =>
+                  `[${m.receivedAtPKT}] From: ${m.fromEmail} | Subject: ${m.subject}\n${m.bodyText}`
+              );
+            nextSites = nextSites.map((s) => {
+              if (s.id !== raw.siteId) return s;
+              const mergedHistory = mergeEmailHistory(s.emailHistory, threadEntries);
+              const firstOutgoing = threadEntries.find((e) => e.direction === 'Outgoing');
+              const prevResp = s.publisherResponsesHistory || [];
+              const nextResponses = [...prevResp];
+              for (const respText of incomingTextEntries) {
+                if (!nextResponses.some((x) => x.trim() === respText.trim())) {
+                  nextResponses.push(respText);
+                }
+              }
+              return {
+                ...s,
+                originalEmailSubject:
+                  s.originalEmailSubject || firstOutgoing?.subject || raw.subject || undefined,
+                initialEmailBody: s.initialEmailBody || firstOutgoing?.body || '',
+                emailHistory: mergedHistory,
+                publisherResponsesHistory: nextResponses,
+                dealStatus: computeDealStatus(s),
+              };
+            });
+          }
+
+          const prevItem = existingRepliesByMsgId.get(raw.messageId);
+          if (prevItem) {
+            classifiedItems.push(prevItem);
+          } else {
+            const offerCheck = calculateStage1Offer(targetSite?.quotedPrice || '');
+            classifiedItems.push({
+              ...raw,
+              classification:
+                targetSite?.replyStatus === 'Replied — Price Quoted'
+                  ? 'Price Quoted'
+                  : targetSite?.replyStatus === 'Replied — Declined'
+                    ? 'Declined'
+                    : targetSite?.replyStatus === 'Bounced'
+                      ? 'Bounced'
+                      : 'Interested',
+              extractedPrice: targetSite?.quotedPrice || '',
+              extractedTerms: targetSite?.termsOffered || '',
+              numericPrice: offerCheck.numericQuote,
+            });
+          }
+          continue;
+        }
+
+        const isResponseToStage1 =
+          targetSite?.negotiationStage === 'Stage 1 — Offer Sent' ||
+          targetSite?.negotiationStage === 'Stage 1 — Offer Sent (20%)' ||
+          targetSite?.negotiationStage === 'Stage 1 — Initial Offer Sent (20%)';
+        const isResponseToStage2 =
+          targetSite?.negotiationStage === 'Stage 2 — Offer Sent (35%)' ||
+          targetSite?.negotiationStage === 'Stage 2 — Second Offer Sent (35%)';
+        const isResponseToStage3 =
+          targetSite?.negotiationStage === 'Stage 3 — Best Rate Requested';
+
+        const negotiationContext =
+          isResponseToStage1 && targetSite
+            ? {
+                stage: 1 as const,
+                quotedPrice: targetSite.quotedPrice,
+                offerSent:
+                  targetSite.negotiationOffer ||
+                  calculateStage1Offer(targetSite.quotedPrice).formattedOffer,
+              }
+            : isResponseToStage2 && targetSite
+              ? {
+                  stage: 2 as const,
+                  quotedPrice: targetSite.quotedPrice,
+                  offerSent:
+                    targetSite.negotiationStage2Offer ||
+                    calculateStage2Offer(targetSite.quotedPrice).formattedOffer,
+                }
+              : isResponseToStage3 && targetSite
+                ? {
+                    stage: 3 as const,
+                    quotedPrice: targetSite.quotedPrice,
+                    offerSent:
+                      targetSite.negotiationStage2Offer ||
+                      calculateStage2Offer(targetSite.quotedPrice).formattedOffer,
+                  }
+                : undefined;
+
         const res = await fetch('/api/replies/classify', {
           method: 'POST',
           headers: {
@@ -959,31 +2968,49 @@ export default function App() {
             fromEmail: raw.fromEmail,
             subject: raw.subject,
             bodyText: raw.bodyText,
+            negotiationContext,
           }),
         });
 
         let classification: GmailReplyItem['classification'] = 'Interested';
         let extractedPrice = '';
         let extractedTerms = '';
+        let negotiationDecision:
+          | 'Accepted'
+          | 'Counteroffer'
+          | 'Too Low / Better Offer Requested'
+          | 'Rejected Offer'
+          | 'Hard Declined'
+          | 'Other' = 'Other';
 
         if (res.ok) {
           const data = (await res.json()) as {
             classification: GmailReplyItem['classification'];
             extractedPrice: string;
             extractedTerms: string;
+            negotiationDecision?:
+              | 'Accepted'
+              | 'Counteroffer'
+              | 'Too Low / Better Offer Requested'
+              | 'Rejected Offer'
+              | 'Hard Declined'
+              | 'Other';
           };
           classification = data.classification;
           extractedPrice = data.extractedPrice;
           extractedTerms = data.extractedTerms;
+          if (data.negotiationDecision) {
+            negotiationDecision = data.negotiationDecision;
+          }
         }
 
-        const numPriceMatch = extractedPrice.replace(/,/g, '.').match(/(\d+(?:\.\d{1,2})?)/);
+        const parsedOffer = calculateStage1Offer(extractedPrice);
         classifiedItems.push({
           ...raw,
           classification,
           extractedPrice,
           extractedTerms,
-          numericPrice: numPriceMatch ? Number(numPriceMatch[1]) : null,
+          numericPrice: parsedOffer.numericQuote,
         });
 
         const mappedStatus: ReplyStatus =
@@ -997,22 +3024,398 @@ export default function App() {
                   ? 'No Reply'
                   : 'Replied — Interested';
 
-        nextSites = nextSites.map((s) =>
-          s.id === raw.siteId
-            ? {
-                ...s,
-                replyStatus: mappedStatus,
-                quotedPrice: extractedPrice || s.quotedPrice,
-                termsOffered: extractedTerms || s.termsOffered,
-                lastReplyDate: raw.receivedAtPKT,
-                nextFollowUpDate: mappedStatus === 'No Reply' ? s.nextFollowUpDate : '',
-                remarks:
-                  classification === 'Out-of-Office'
-                    ? `${s.remarks ? `${s.remarks} · ` : ''}Out-of-Office auto-reply received`
-                    : s.remarks,
+        const cleanSummary = raw.bodyText.replace(/\s+/g, ' ').trim().slice(0, 260);
+        const responseSummary = extractedPrice
+          ? `${extractedPrice} — ${cleanSummary}`
+          : cleanSummary;
+
+        if (
+          isResponseToStage1 &&
+          classification !== 'Out-of-Office' &&
+          classification !== 'Bounced'
+        ) {
+          const stage1OfferStr =
+            targetSite?.negotiationOffer ||
+            calculateStage1Offer(targetSite?.quotedPrice || '').formattedOffer;
+          const stage2Calc = calculateStage2Offer(targetSite?.quotedPrice || '');
+
+          if (negotiationDecision === 'Accepted') {
+            dealConfirmEligibleFromSync.add(raw.siteId);
+            nextSites = nextSites.map((s) =>
+              s.id === raw.siteId
+                ? {
+                    ...s,
+                    negotiationStage: 'Awaiting Final Approval' as const,
+                    negotiationOutcome: 'Accepted' as const,
+                    finalPrice: stage1OfferStr,
+                    negotiationResponse: responseSummary,
+                    termsOffered: extractedTerms || s.termsOffered,
+                    lastIncomingMessageId: raw.messageId,
+                    lastReplyDate: raw.receivedAtPKT,
+                    remarks: `${s.remarks ? `${s.remarks} · ` : ''}Stage 1 accepted (${stage1OfferStr}) on ${raw.receivedAtPKT} — ready for Deal Confirmation`,
+                  }
+                : s
+            );
+            await addLog(
+              'Negotiation Reply',
+              raw.domainName,
+              `Publisher accepted Stage 1 offer (${stage1OfferStr}). Ready for Deal Confirmation.`
+            );
+          } else if (negotiationDecision === 'Hard Declined') {
+            nextSites = nextSites.map((s) =>
+              s.id === raw.siteId
+                ? {
+                    ...s,
+                    replyStatus: 'Replied — Declined' as const,
+                    negotiationStage: 'Negotiation Rejected' as const,
+                    negotiationOutcome: 'Negotiation Rejected' as const,
+                    negotiationResponse: responseSummary,
+                    optedOut: true,
+                    lastIncomingMessageId: raw.messageId,
+                    lastReplyDate: raw.receivedAtPKT,
+                    remarks: `${s.remarks ? `${s.remarks} · ` : ''}Publisher declined guest posts (${raw.receivedAtPKT})`,
+                  }
+                : s
+            );
+            await addLog(
+              'Negotiation Reply',
+              raw.domainName,
+              `Publisher declined participation after Stage 1.`
+            );
+          } else {
+            const counterNum = parsedOffer.numericQuote;
+            const stage1Num = calculateStage1Offer(targetSite?.quotedPrice || '').numericOffer;
+            const shouldAdvanceToStage2 =
+              negotiationDecision !== 'Counteroffer' ||
+              counterNum === null ||
+              stage1Num === null ||
+              counterNum > stage1Num;
+
+            if (shouldAdvanceToStage2) {
+              stage2EligibleFromSync.add(raw.siteId);
+            }
+
+            nextSites = nextSites.map((s) =>
+              s.id === raw.siteId
+                ? {
+                    ...s,
+                    negotiationStage: extractedPrice
+                      ? ('Counteroffer Received' as const)
+                      : ('Awaiting Publisher Response' as const),
+                    negotiationOutcome: extractedPrice
+                      ? ('Counteroffer Received' as const)
+                      : ('In Progress' as const),
+                    negotiationStage2Offer: stage2Calc.valid
+                      ? stage2Calc.formattedOffer
+                      : s.negotiationStage2Offer || '',
+                    publisherCounteroffer:
+                      extractedPrice || s.publisherCounteroffer || '',
+                    negotiationResponse: responseSummary,
+                    finalPrice: '',
+                    termsOffered: extractedTerms || s.termsOffered,
+                    lastIncomingMessageId: raw.messageId,
+                    lastReplyDate: raw.receivedAtPKT,
+                    remarks: `${s.remarks ? `${s.remarks} · ` : ''}Stage 1 response (${negotiationDecision}${extractedPrice ? `: ${extractedPrice}` : ''}) on ${raw.receivedAtPKT} — ready for Stage 2 (${stage2Calc.formattedOffer || '35%'})`,
+                  }
+                : s
+            );
+            await addLog(
+              'Negotiation Reply',
+              raw.domainName,
+              `Stage 1 ${negotiationDecision}: ${responseSummary.slice(0, 120)}`
+            );
+          }
+        } else if (
+          isResponseToStage2 &&
+          classification !== 'Out-of-Office' &&
+          classification !== 'Bounced'
+        ) {
+          const stage2OfferStr =
+            targetSite?.negotiationStage2Offer ||
+            calculateStage2Offer(targetSite?.quotedPrice || '').formattedOffer;
+
+          if (negotiationDecision === 'Accepted') {
+            dealConfirmEligibleFromSync.add(raw.siteId);
+            nextSites = nextSites.map((s) =>
+              s.id === raw.siteId
+                ? {
+                    ...s,
+                    negotiationStage: 'Awaiting Final Approval' as const,
+                    negotiationOutcome: 'Accepted' as const,
+                    finalPrice: stage2OfferStr,
+                    negotiationResponse: responseSummary,
+                    termsOffered: extractedTerms || s.termsOffered,
+                    lastIncomingMessageId: raw.messageId,
+                    lastReplyDate: raw.receivedAtPKT,
+                    remarks: `${s.remarks ? `${s.remarks} · ` : ''}Stage 2 accepted (${stage2OfferStr}) on ${raw.receivedAtPKT} — ready for Deal Confirmation`,
+                  }
+                : s
+            );
+            await addLog(
+              'Negotiation Reply',
+              raw.domainName,
+              `Publisher accepted Stage 2 offer (${stage2OfferStr}). Ready for Deal Confirmation.`
+            );
+          } else if (negotiationDecision === 'Hard Declined') {
+            nextSites = nextSites.map((s) =>
+              s.id === raw.siteId
+                ? {
+                    ...s,
+                    replyStatus: 'Replied — Declined' as const,
+                    negotiationStage: 'Negotiation Rejected' as const,
+                    negotiationOutcome: 'Negotiation Rejected' as const,
+                    negotiationResponse: responseSummary,
+                    optedOut: true,
+                    lastIncomingMessageId: raw.messageId,
+                    lastReplyDate: raw.receivedAtPKT,
+                    remarks: `${s.remarks ? `${s.remarks} · ` : ''}Publisher declined guest posts after Stage 2 (${raw.receivedAtPKT})`,
+                  }
+                : s
+            );
+            await addLog(
+              'Negotiation Reply',
+              raw.domainName,
+              `Publisher opted out after Stage 2.`
+            );
+          } else {
+            // Stage 2 rejected, counteroffer > Stage 2, higher budget requested, interested without rate, or best offer requested -> eligible for Stage 3
+            const counterNum = parsedOffer.numericQuote;
+            const stage2Num = calculateStage2Offer(targetSite?.quotedPrice || '').numericOffer;
+            const shouldAdvanceToStage3 =
+              negotiationDecision !== 'Counteroffer' ||
+              counterNum === null ||
+              stage2Num === null ||
+              counterNum > stage2Num;
+
+            if (shouldAdvanceToStage3) {
+              stage3EligibleFromSync.add(raw.siteId);
+            }
+
+            nextSites = nextSites.map((s) =>
+              s.id === raw.siteId
+                ? {
+                    ...s,
+                    negotiationStage: extractedPrice
+                      ? ('Counteroffer Received' as const)
+                      : ('Open for Stage 3' as const),
+                    negotiationOutcome: extractedPrice
+                      ? ('Counteroffer Received' as const)
+                      : ('Open for Stage 3' as const),
+                    publisherCounteroffer:
+                      extractedPrice || s.publisherCounteroffer || '',
+                    negotiationResponse: responseSummary,
+                    finalPrice: '',
+                    termsOffered: extractedTerms || s.termsOffered,
+                    lastIncomingMessageId: raw.messageId,
+                    lastReplyDate: raw.receivedAtPKT,
+                    remarks: `${s.remarks ? `${s.remarks} · ` : ''}Stage 2 response (${negotiationDecision}${extractedPrice ? `: ${extractedPrice}` : ''}) on ${raw.receivedAtPKT} — ready for Stage 3`,
+                  }
+                : s
+            );
+            await addLog(
+              'Negotiation Reply',
+              raw.domainName,
+              `Stage 2 ${negotiationDecision} — eligible for Stage 3: ${responseSummary.slice(0, 120)}`
+            );
+          }
+        } else if (
+          isResponseToStage3 &&
+          classification !== 'Out-of-Office' &&
+          classification !== 'Bounced'
+        ) {
+          if (negotiationDecision === 'Hard Declined') {
+            nextSites = nextSites.map((s) =>
+              s.id === raw.siteId
+                ? {
+                    ...s,
+                    replyStatus: 'Replied — Declined' as const,
+                    negotiationStage: 'Negotiation Rejected' as const,
+                    negotiationOutcome: 'Negotiation Rejected' as const,
+                    negotiationResponse: responseSummary,
+                    optedOut: true,
+                    lastIncomingMessageId: raw.messageId,
+                    lastReplyDate: raw.receivedAtPKT,
+                    remarks: `${s.remarks ? `${s.remarks} · ` : ''}Publisher declined participation after Stage 3 (${raw.receivedAtPKT})`,
+                  }
+                : s
+            );
+            await addLog(
+              'Negotiation Reply',
+              raw.domainName,
+              `Publisher declined participation after Stage 3.`
+            );
+          } else if (negotiationDecision === 'Accepted' && !extractedPrice) {
+            const agreedPriorRate =
+              targetSite?.negotiationStage2Offer ||
+              calculateStage2Offer(targetSite?.quotedPrice || '').formattedOffer;
+            if (agreedPriorRate) {
+              dealConfirmEligibleFromSync.add(raw.siteId);
+            }
+            nextSites = nextSites.map((s) =>
+              s.id === raw.siteId
+                ? {
+                    ...s,
+                    negotiationStage: 'Awaiting Final Approval' as const,
+                    negotiationOutcome: 'Accepted' as const,
+                    finalPrice: agreedPriorRate,
+                    negotiationResponse: responseSummary,
+                    termsOffered: extractedTerms || s.termsOffered,
+                    lastIncomingMessageId: raw.messageId,
+                    lastReplyDate: raw.receivedAtPKT,
+                    remarks: `${s.remarks ? `${s.remarks} · ` : ''}Publisher accepted prior rate (${agreedPriorRate}) in Stage 3 reply (${raw.receivedAtPKT})`,
+                  }
+                : s
+            );
+          } else if (extractedPrice) {
+            // Stage 3 Rules 3, 4, 5, 6, 7: Evaluate against original quote & budget; NEVER auto-accept; proceed to approval if reasonable, else Manual Review Required
+            const evalResult = evaluateStage3Offer(
+              targetSite?.quotedPrice || '',
+              extractedPrice,
+              settingsRef.current.maxNegotiationBudgetPercent
+            );
+            const nextStage = evalResult.isReasonable
+              ? ('Counteroffer Received' as const)
+              : ('Manual Review Required' as const);
+            const nextOutcome = evalResult.isReasonable
+              ? ('Counteroffer Received' as const)
+              : ('Manual Review Required' as const);
+
+            nextSites = nextSites.map((s) =>
+              s.id === raw.siteId
+                ? {
+                    ...s,
+                    negotiationStage: nextStage,
+                    negotiationOutcome: nextOutcome,
+                    negotiationStage3Rate: extractedPrice,
+                    publisherCounteroffer: extractedPrice,
+                    negotiationResponse: responseSummary,
+                    finalPrice: '',
+                    termsOffered: extractedTerms || s.termsOffered,
+                    lastIncomingMessageId: raw.messageId,
+                    lastReplyDate: raw.receivedAtPKT,
+                    remarks: `${s.remarks ? `${s.remarks} · ` : ''}Stage 3 rate: ${evalResult.summary}`,
+                  }
+                : s
+            );
+            await addLog(
+              'Negotiation Reply',
+              raw.domainName,
+              `Stage 3 publisher rate ${evalResult.summary}`
+            );
+          } else {
+            nextSites = nextSites.map((s) =>
+              s.id === raw.siteId
+                ? {
+                    ...s,
+                    negotiationStage: 'Manual Review Required' as const,
+                    negotiationOutcome: 'Manual Review Required' as const,
+                    negotiationResponse: responseSummary,
+                    finalPrice: '',
+                    termsOffered: extractedTerms || s.termsOffered,
+                    lastIncomingMessageId: raw.messageId,
+                    lastReplyDate: raw.receivedAtPKT,
+                    remarks: `${s.remarks ? `${s.remarks} · ` : ''}Stage 3 reply requires manual review (${raw.receivedAtPKT})`,
+                  }
+                : s
+            );
+            await addLog(
+              'Negotiation Reply',
+              raw.domainName,
+              `Stage 3 reply needs manual review: ${responseSummary.slice(0, 120)}`
+            );
+          }
+        } else {
+          nextSites = nextSites.map((s) => {
+            if (s.id !== raw.siteId) return s;
+            const quoteToUse = extractedPrice || s.quotedPrice;
+            const stage1 = calculateStage1Offer(quoteToUse);
+            const stage2 = calculateStage2Offer(quoteToUse);
+            return {
+              ...s,
+              replyStatus: mappedStatus,
+              originalEmailSubject: s.originalEmailSubject || raw.subject || undefined,
+              quotedPrice: quoteToUse,
+              negotiationOffer: stage1.valid
+                ? stage1.formattedOffer
+                : s.negotiationOffer || '',
+              negotiationStage2Offer: stage2.valid
+                ? stage2.formattedOffer
+                : s.negotiationStage2Offer || '',
+              negotiationStage: s.negotiationStage || 'None',
+              negotiationOutcome:
+                s.negotiationOutcome ||
+                (mappedStatus === 'Replied — Price Quoted'
+                  ? ('In Progress' as const)
+                  : undefined),
+              termsOffered: extractedTerms || s.termsOffered,
+              lastIncomingMessageId: raw.messageId,
+              lastReplyDate: raw.receivedAtPKT,
+              nextFollowUpDate: mappedStatus === 'No Reply' ? s.nextFollowUpDate : '',
+              remarks:
+                classification === 'Out-of-Office'
+                  ? `${s.remarks ? `${s.remarks} · ` : ''}Out-of-Office auto-reply received`
+                  : s.remarks,
+            };
+          });
+        }
+
+        // Backfill complete email thread history (all outgoing + incoming full email bodies)
+        if (raw.allMessages && raw.allMessages.length > 0) {
+          const threadEntries: EmailHistoryEntry[] = raw.allMessages.map((m) => ({
+            id: m.messageId,
+            direction: m.direction,
+            stageLabel: detectStageLabelFromEmail(m.direction, m.bodyText, m.subject),
+            fromEmail: m.fromEmail,
+            toEmail: m.toEmail,
+            subject: m.subject,
+            body: m.bodyText,
+            timestampPKT: m.receivedAtPKT,
+            threadId: raw.threadId,
+            extractedPrice:
+              m.messageId === raw.messageId && extractedPrice
+                ? extractedPrice
+                : undefined,
+          }));
+
+          const incomingTextEntries = raw.allMessages
+            .filter((m) => m.direction === 'Incoming')
+            .map(
+              (m) =>
+                `[${m.receivedAtPKT}] From: ${m.fromEmail} | Subject: ${m.subject}\n${m.bodyText}`
+            );
+
+          nextSites = nextSites.map((s) => {
+            if (s.id !== raw.siteId) return s;
+            const mergedHistory = mergeEmailHistory(s.emailHistory, threadEntries);
+            const firstOutgoing = threadEntries.find(
+              (e) => e.direction === 'Outgoing'
+            );
+            const prevResp = s.publisherResponsesHistory || [];
+            const nextResponses = [...prevResp];
+            for (const respText of incomingTextEntries) {
+              if (!nextResponses.some((x) => x.trim() === respText.trim())) {
+                nextResponses.push(respText);
               }
-            : s
-        );
+            }
+            const prevCounters = s.publisherCounteroffersHistory || [];
+            const nextCounters =
+              extractedPrice &&
+              !prevCounters.includes(extractedPrice)
+                ? [...prevCounters, extractedPrice]
+                : prevCounters;
+
+            return {
+              ...s,
+              originalEmailSubject:
+                s.originalEmailSubject || firstOutgoing?.subject || raw.subject || undefined,
+              initialEmailBody: s.initialEmailBody || firstOutgoing?.body || '',
+              emailHistory: mergedHistory,
+              publisherResponsesHistory: nextResponses,
+              publisherCounteroffersHistory: nextCounters,
+              dealStatus: computeDealStatus(s),
+            };
+          });
+        }
       }
 
       // Check bounce rate threshold (> 5%)
@@ -1031,6 +3434,7 @@ export default function App() {
       }
 
       setReplies(classifiedItems);
+      sitesRef.current = nextSites;
       setSites(nextSites);
       await syncSitesIfConnected(nextSites);
       await addLog(
@@ -1038,7 +3442,139 @@ export default function App() {
         '',
         `Checked ${sentSites.length} thread(s); found ${classifiedItems.length} reply/bounce message(s).`
       );
-      showToast(`Synced ${classifiedItems.length} thread reply/bounce message(s).`);
+
+      // Automatic Stage 1 Negotiation (20% of Quoted Price) when enabled
+      let autoStage1Sent = 0;
+      if (settingsRef.current.autoNegotiateStage1 && !settingsRef.current.outreachPaused) {
+        const autoCandidates = nextSites.filter(
+          (s) =>
+            !s.optedOut &&
+            (!s.negotiationStage || s.negotiationStage === 'None') &&
+            s.replyStatus === 'Replied — Price Quoted' &&
+            Boolean(s.quotedPrice.trim()) &&
+            Boolean(s.gmailThreadId) &&
+            calculateStage1Offer(s.quotedPrice).valid &&
+            isValidOutreachEmail(s.contactEmail).valid &&
+            !hasExistingStage1Negotiation(s, draftsRef.current)
+        );
+
+        for (const site of autoCandidates) {
+          const draft = createStage1NegotiationDraft(site);
+          if (!draft) continue;
+          setDrafts((prev) => [draft, ...prev]);
+          draftsRef.current = [draft, ...draftsRef.current];
+          const outcome = await executeSingleDraftSend(draft);
+          if (outcome === 'sent') autoStage1Sent++;
+          if (outcome === 'stop') break;
+        }
+      }
+
+      // Automatic Stage 2 Negotiation (35% of Original Quoted Price) when enabled
+      let autoStage2Sent = 0;
+      if (settingsRef.current.autoNegotiateStage2 && !settingsRef.current.outreachPaused) {
+        const latestSites = sitesRef.current;
+        const stage2Candidates = latestSites.filter(
+          (s) =>
+            !s.optedOut &&
+            (isStage2EligibleStage(s) || stage2EligibleFromSync.has(s.id)) &&
+            !s.negotiationStage2SentAtPKT &&
+            s.negotiationStage !== 'Accepted' &&
+            s.negotiationStage !== 'Awaiting Final Approval' &&
+            s.negotiationStage !== 'Deal Confirmed' &&
+            Boolean(s.quotedPrice.trim()) &&
+            Boolean(s.gmailThreadId) &&
+            calculateStage2Offer(s.quotedPrice).valid &&
+            isValidOutreachEmail(s.contactEmail).valid &&
+            !hasExistingStage2Negotiation(s, draftsRef.current)
+        );
+
+        for (const site of stage2Candidates) {
+          const draft = createStage2NegotiationDraft(site);
+          if (!draft) continue;
+          setDrafts((prev) => [draft, ...prev]);
+          draftsRef.current = [draft, ...draftsRef.current];
+          const outcome = await executeSingleDraftSend(draft);
+          if (outcome === 'sent') autoStage2Sent++;
+          if (outcome === 'stop') break;
+        }
+      }
+
+      // Automatic Stage 3 Best Rate Request when enabled
+      let autoStage3Sent = 0;
+      if (settingsRef.current.autoNegotiateStage3 && !settingsRef.current.outreachPaused) {
+        const latestSites = sitesRef.current;
+        const stage3Candidates = latestSites.filter(
+          (s) =>
+            !s.optedOut &&
+            (isStage3EligibleStage(s) || stage3EligibleFromSync.has(s.id)) &&
+            !s.negotiationStage3SentAtPKT &&
+            s.negotiationStage !== 'Accepted' &&
+            s.negotiationStage !== 'Awaiting Final Approval' &&
+            s.negotiationStage !== 'Deal Confirmed' &&
+            Boolean(s.gmailThreadId) &&
+            isValidOutreachEmail(s.contactEmail).valid &&
+            !hasExistingStage3Negotiation(s, draftsRef.current)
+        );
+
+        for (const site of stage3Candidates) {
+          const draft = createStage3NegotiationDraft(site);
+          if (!draft) continue;
+          setDrafts((prev) => [draft, ...prev]);
+          draftsRef.current = [draft, ...draftsRef.current];
+          const outcome = await executeSingleDraftSend(draft);
+          if (outcome === 'sent') autoStage3Sent++;
+          if (outcome === 'stop') break;
+        }
+      }
+
+      // Automatic Deal Confirmation ONLY when publisher explicitly accepted our Stage 1 or Stage 2 offer
+      let autoDealConfirmedSent = 0;
+      if (settingsRef.current.autoDealConfirmation && !settingsRef.current.outreachPaused) {
+        const latestSites = sitesRef.current;
+        const confirmCandidates = latestSites.filter(
+          (s) =>
+            !s.optedOut &&
+            dealConfirmEligibleFromSync.has(s.id) &&
+            s.negotiationStage === 'Awaiting Final Approval' &&
+            s.negotiationOutcome === 'Accepted' &&
+            Boolean(s.finalPrice) &&
+            Boolean(s.gmailThreadId) &&
+            isValidOutreachEmail(s.contactEmail).valid &&
+            !hasExistingDealConfirmation(s, draftsRef.current)
+        );
+
+        for (const site of confirmCandidates) {
+          const draft = createDealConfirmationDraft(site, site.finalPrice);
+          if (!draft) continue;
+          setDrafts((prev) => [draft, ...prev]);
+          draftsRef.current = [draft, ...draftsRef.current];
+          const outcome = await executeSingleDraftSend(draft);
+          if (outcome === 'sent') autoDealConfirmedSent++;
+          if (outcome === 'stop') break;
+        }
+      }
+
+      if (
+        autoStage1Sent > 0 ||
+        autoStage2Sent > 0 ||
+        autoStage3Sent > 0 ||
+        autoDealConfirmedSent > 0
+      ) {
+        const parts: string[] = [];
+        if (autoStage1Sent > 0) parts.push(`${autoStage1Sent} Stage 1 (20%)`);
+        if (autoStage2Sent > 0) parts.push(`${autoStage2Sent} Stage 2 (35%)`);
+        if (autoStage3Sent > 0) parts.push(`${autoStage3Sent} Stage 3`);
+        if (autoDealConfirmedSent > 0) {
+          parts.push(`${autoDealConfirmedSent} Deal Confirmation`);
+        }
+        showToast(
+          `Synced ${classifiedItems.length} reply message(s) and sent ${parts.join(', ')}.`
+        );
+      } else {
+        showToast(
+          `Synced ${classifiedItems.length} thread reply/bounce message(s).`
+        );
+      }
     } catch (err) {
       showToast(
         err instanceof Error ? err.message : 'Reply sync failed.',
@@ -1121,27 +3657,6 @@ export default function App() {
     });
   };
 
-  const handleToggleFullAutomation = (enableFull: boolean) => {
-    if (!enableFull) {
-      setSettings((prev) => ({ ...prev, supervisedTestMode: true }));
-      addLog('Mode Changed', '', 'Switched to Supervised Test Mode (5 sites).');
-      return;
-    }
-    setConfirmState({
-      open: true,
-      title: 'Enable Full Outreach Automation?',
-      description: `This lifts the 5-site supervised test limit and allows batch research (up to ${settings.dailyResearchLimit}/day) and paced outreach queues (up to ${settings.dailyEmailLimit}/day).`,
-      confirmLabel: 'Enable Full Automation',
-      tone: 'warning',
-      onConfirm: () => {
-        setConfirmState((s) => ({ ...s, open: false }));
-        setSettings((prev) => ({ ...prev, supervisedTestMode: false }));
-        addLog('Mode Changed', '', 'Enabled Full Outreach Automation mode.');
-        showToast('Full Outreach Automation enabled.');
-      },
-    });
-  };
-
   const daily = getDailyStatsPKT(sites, activityLog);
   const pendingApprovalCount = drafts.filter(
     (d) => d.approvalStatus === 'Pending Approval'
@@ -1198,9 +3713,7 @@ export default function App() {
         </nav>
 
         <div className="border-t border-slate-200 p-4 text-xs text-slate-500">
-          <p className="font-medium text-slate-700">
-            {settings.supervisedTestMode ? 'Supervised Test Mode' : 'Full Automation'}
-          </p>
+          <p className="font-medium text-slate-700">Asia/Karachi (PKT)</p>
           <p className="mt-1 font-mono-tabular">{nowPKTLabel}</p>
         </div>
       </aside>
@@ -1360,10 +3873,11 @@ export default function App() {
               settings={settings}
               sheetConfig={sheetConfig}
               connectedEmail={connectedGmail}
+              isResearching={isResearching}
+              hasCompletedInitialResearch={hasCompletedInitialResearch}
               onNavigate={setActiveTab}
               onOpenImport={() => setImportOpen(true)}
-              onRunTestBatch={handleRunResearchBatch}
-              onEnableFullAutomation={() => handleToggleFullAutomation(true)}
+              onRunResearchAll={handleRunResearchAll}
               onSignIn={handleSignIn}
             />
           )}
@@ -1374,9 +3888,12 @@ export default function App() {
               originalRows={originalRows}
               activityLog={activityLog}
               syncingSheet={syncingSheet}
+              savingFinalResults={savingFinalResults}
               onOpenImport={() => setImportOpen(true)}
               onSyncToSheet={handleManualSyncToSheet}
+              onSaveFinalResults={handleSaveFinalResultsToSheet}
               onUpdateSite={handleUpdateSite}
+              onClearAll={handleClearWorkspace}
             />
           )}
 
@@ -1385,9 +3902,10 @@ export default function App() {
               sites={sites}
               settings={settings}
               isResearching={isResearching}
+              hasCompletedInitialResearch={hasCompletedInitialResearch}
               researchProgress={researchProgress}
               researchedToday={daily.researchedToday}
-              onRunBatch={handleRunResearchBatch}
+              onResearchAll={handleRunResearchAll}
               onStopBatch={() => {
                 stopResearchRef.current = true;
               }}
@@ -1402,8 +3920,10 @@ export default function App() {
               drafts={drafts}
               settings={settings}
               connectedEmail={connectedGmail}
+              hasGmailToken={Boolean(accessToken)}
               draftLoadStatus={draftLoadStatus}
               sentToday={daily.sentToday}
+              sendingDraftId={sendingDraftId}
               isSendingQueue={isSendingQueue}
               queueCountdownSec={queueCountdownSec}
               onLoadGmailDraft={handleLoadGmailDraft}
@@ -1424,12 +3944,12 @@ export default function App() {
                 );
               }}
               onSkipDraft={handleSkipDraft}
+              onRetryDraft={handleRetryDraft}
               onSendApprovedSingle={handleSendApprovedSingle}
               onStartPacedQueue={handleStartPacedQueue}
               onStopPacedQueue={() => {
                 stopQueueRef.current = true;
               }}
-              onEnableFullAutomation={() => handleToggleFullAutomation(true)}
               onRequireSignIn={handleSignIn}
             />
           )}
@@ -1440,8 +3960,41 @@ export default function App() {
               replies={replies}
               isSyncingReplies={isSyncingReplies}
               connectedEmail={connectedGmail}
+              hasGmailToken={Boolean(accessToken)}
+              autoNegotiateStage1={settings.autoNegotiateStage1}
+              autoNegotiateStage2={settings.autoNegotiateStage2}
+              autoNegotiateStage3={settings.autoNegotiateStage3}
+              autoDealConfirmation={settings.autoDealConfirmation}
+              maxNegotiationBudgetPercent={settings.maxNegotiationBudgetPercent}
+              sendingDraftId={sendingDraftId}
+              onToggleAutoNegotiate={(enabled) =>
+                setSettings((prev) => ({ ...prev, autoNegotiateStage1: enabled }))
+              }
+              onToggleAutoNegotiateStage2={(enabled) =>
+                setSettings((prev) => ({ ...prev, autoNegotiateStage2: enabled }))
+              }
+              onToggleAutoNegotiateStage3={(enabled) =>
+                setSettings((prev) => ({ ...prev, autoNegotiateStage3: enabled }))
+              }
+              onToggleAutoDealConfirmation={(enabled) =>
+                setSettings((prev) => ({ ...prev, autoDealConfirmation: enabled }))
+              }
               onSyncReplies={handleSyncReplies}
               onQueueFollowUp={handleQueueFollowUp}
+              onQueueStage1Negotiation={handleQueueStage1Negotiation}
+              onSendStage1Negotiation={handleSendStage1Negotiation}
+              onRunAutoStage1All={handleRunAutoStage1All}
+              onQueueStage2Negotiation={handleQueueStage2Negotiation}
+              onSendStage2Negotiation={handleSendStage2Negotiation}
+              onRunAutoStage2All={handleRunAutoStage2All}
+              onQueueStage3Negotiation={handleQueueStage3Negotiation}
+              onSendStage3Negotiation={handleSendStage3Negotiation}
+              onRunAutoStage3All={handleRunAutoStage3All}
+              onQueueDealConfirmation={handleQueueDealConfirmation}
+              onSendDealConfirmation={handleSendDealConfirmation}
+              onMarkNegotiationRejected={handleMarkNegotiationRejected}
+              onArchiveVerifiedDeal={handleArchiveVerifiedDeal}
+              hasConnectedSheet={Boolean(sheetConfig.spreadsheetId)}
               onRequireSignIn={handleSignIn}
             />
           )}
@@ -1471,7 +4024,6 @@ export default function App() {
               }
               onSignIn={handleSignIn}
               onSignOut={handleSignOut}
-              onToggleMode={handleToggleFullAutomation}
               onOpenImport={() => setImportOpen(true)}
             />
           )}

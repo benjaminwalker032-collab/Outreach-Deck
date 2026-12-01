@@ -186,37 +186,97 @@ export async function sendGmailEmail(
     subject: string;
     body: string;
     threadId?: string;
+    inReplyTo?: string;
+    references?: string;
   }
-): Promise<{ ok: boolean; messageId?: string; threadId?: string; error?: string }> {
-  if (!params.fromEmail) {
+): Promise<{
+  ok: boolean;
+  messageId?: string;
+  threadId?: string;
+  error?: string;
+  authExpired?: boolean;
+}> {
+  const fromEmail = params.fromEmail.trim().replace(/[\r\n<>]/g, '');
+  const toEmail = params.toEmail.trim().replace(/[\r\n<>]/g, '');
+  const cleanSubject = params.subject.replace(/[\r\n]+/g, ' ').trim();
+  const cleanFromName = (params.fromName || 'Outreach').replace(/[\r\n"]+/g, '').trim();
+
+  if (!token) {
+    return {
+      ok: false,
+      authExpired: true,
+      error: 'Gmail authorization token is missing. Please sign in with Google again.',
+    };
+  }
+  if (!fromEmail) {
     return { ok: false, error: 'Connected Gmail sender address is missing.' };
   }
+  if (!toEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(toEmail)) {
+    return { ok: false, error: `Invalid recipient email address: "${params.toEmail}".` };
+  }
+  if (!cleanSubject) {
+    return { ok: false, error: 'Email subject cannot be empty.' };
+  }
+  if (!params.body.trim()) {
+    return { ok: false, error: 'Email body cannot be empty.' };
+  }
+
+  const encodedFromName = /^[\x20-\x7E]*$/.test(cleanFromName)
+    ? `"${cleanFromName}"`
+    : encodeMimeSubject(cleanFromName);
+
+  const normalizedBody = params.body.replace(/\r?\n/g, '\r\n');
 
   const headers = [
-    `From: "${params.fromName.replace(/"/g, '')}" <${params.fromEmail}>`,
-    `To: ${params.toEmail}`,
-    `Subject: ${encodeMimeSubject(params.subject)}`,
-    'MIME-Version: 1.0',
-    'Content-Type: text/plain; charset="UTF-8"',
-    'Content-Transfer-Encoding: 8bit',
+    `From: ${encodedFromName} <${fromEmail}>`,
+    `To: ${toEmail}`,
+    `Subject: ${encodeMimeSubject(cleanSubject)}`,
   ];
 
-  const rawMime = `${headers.join('\r\n')}\r\n\r\n${params.body}`;
+  const cleanInReplyTo = (params.inReplyTo || '').replace(/[\r\n]+/g, ' ').trim();
+  const cleanReferences = (params.references || '').replace(/[\r\n]+/g, ' ').trim();
+  if (cleanInReplyTo) {
+    headers.push(`In-Reply-To: ${cleanInReplyTo}`);
+  }
+  if (cleanReferences) {
+    headers.push(`References: ${cleanReferences}`);
+  } else if (cleanInReplyTo) {
+    headers.push(`References: ${cleanInReplyTo}`);
+  }
+
+  headers.push(
+    'MIME-Version: 1.0',
+    'Content-Type: text/plain; charset="UTF-8"',
+    'Content-Transfer-Encoding: 8bit'
+  );
+
+  const rawMime = `${headers.join('\r\n')}\r\n\r\n${normalizedBody}`;
   const raw = toBase64Url(rawMime);
 
   const payload: { raw: string; threadId?: string } = { raw };
-  if (params.threadId) {
-    payload.threadId = params.threadId;
+  if (params.threadId && params.threadId.trim()) {
+    payload.threadId = params.threadId.trim();
   }
 
-  const res = await fetch(`${GMAIL_BASE}/messages/send`, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify(payload),
-  });
+  let res: Response;
+  try {
+    res = await fetch(`${GMAIL_BASE}/messages/send`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+    });
+  } catch (err) {
+    return {
+      ok: false,
+      error:
+        err instanceof Error
+          ? `Network error calling Gmail API: ${err.message}`
+          : 'Network error calling Gmail API.',
+    };
+  }
 
   if (!res.ok) {
     const errText = await res.text();
@@ -227,6 +287,27 @@ export async function sendGmailEmail(
     } catch {
       if (errText) msg = errText;
     }
+
+    if (res.status === 401) {
+      return {
+        ok: false,
+        authExpired: true,
+        error: 'Gmail session expired (401). Please click "Sign in with Google" to reconnect.',
+      };
+    }
+
+    if (
+      res.status === 403 &&
+      /insufficient|scope|permission/i.test(msg)
+    ) {
+      return {
+        ok: false,
+        authExpired: true,
+        error:
+          'Gmail send permission was not granted. Please sign in with Google again and allow Gmail Send access.',
+      };
+    }
+
     return { ok: false, error: msg };
   }
 
@@ -242,6 +323,17 @@ export async function sendGmailEmail(
   };
 }
 
+export interface ThreadHistoryMessage {
+  messageId: string;
+  direction: 'Outgoing' | 'Incoming';
+  fromEmail: string;
+  toEmail: string;
+  subject: string;
+  bodyText: string;
+  receivedAtPKT: string;
+  timestampMs: number;
+}
+
 export interface RawThreadReply {
   siteId: string;
   domainName: string;
@@ -252,6 +344,7 @@ export interface RawThreadReply {
   threadId: string;
   messageId: string;
   receivedAtPKT: string;
+  allMessages: ThreadHistoryMessage[];
 }
 
 export async function fetchThreadReplies(
@@ -279,6 +372,25 @@ export async function fetchThreadReplies(
     };
 
     const messages = threadData.messages || [];
+    const allMessages: ThreadHistoryMessage[] = messages.map((msg) => {
+      const from = getHeader(msg.payload?.headers, 'From');
+      const to = getHeader(msg.payload?.headers, 'To');
+      const subject = getHeader(msg.payload?.headers, 'Subject');
+      const bodyText = extractPlainBody(msg.payload) || msg.snippet || '';
+      const ts = msg.internalDate ? Number(msg.internalDate) : Date.now();
+      const isOutgoing = !from || from.toLowerCase().includes(lowerSender);
+      return {
+        messageId: msg.id,
+        direction: isOutgoing ? 'Outgoing' : 'Incoming',
+        fromEmail: from,
+        toEmail: to,
+        subject,
+        bodyText,
+        receivedAtPKT: formatPKTDateTime(ts),
+        timestampMs: ts,
+      };
+    });
+
     // Find latest message NOT sent by our own account
     const incoming = [...messages].reverse().find((msg) => {
       const from = getHeader(msg.payload?.headers, 'From').toLowerCase();
@@ -302,8 +414,153 @@ export async function fetchThreadReplies(
       threadId: threadData.id,
       messageId: incoming.id,
       receivedAtPKT: formatPKTDateTime(ts),
+      allMessages,
     });
   }
 
   return results;
 }
+
+function extractEmailAddress(headerVal: string): string {
+  const match = (headerVal || '').match(/<([^>\s]+@[^>\s]+)>/);
+  if (match) return match[1].trim();
+  const bare = (headerVal || '').match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/);
+  return bare ? bare[0].trim() : '';
+}
+
+export interface ThreadReplyInspection {
+  found: boolean;
+  authExpired?: boolean;
+  error?: string;
+  threadId?: string;
+  originalSubject?: string;
+  replySubject?: string;
+  recipientEmail?: string;
+  inReplyTo?: string;
+  references?: string;
+  sentBodies?: string[];
+}
+
+export async function inspectGmailThreadForReply(
+  token: string,
+  threadId: string,
+  senderEmail: string
+): Promise<ThreadReplyInspection> {
+  const cleanThreadId = (threadId || '').trim();
+  if (!cleanThreadId) {
+    return {
+      found: false,
+      error: 'Original Gmail thread ID is missing. Manual review required.',
+    };
+  }
+
+  let res: Response;
+  try {
+    res = await fetch(
+      `${GMAIL_BASE}/threads/${encodeURIComponent(cleanThreadId)}?format=full`,
+      {
+        headers: { Authorization: `Bearer ${token}` },
+      }
+    );
+  } catch (err) {
+    return {
+      found: false,
+      error:
+        err instanceof Error
+          ? `Unable to inspect Gmail thread: ${err.message}`
+          : 'Unable to inspect Gmail thread.',
+    };
+  }
+
+  if (!res.ok) {
+    if (res.status === 401) {
+      return {
+        found: false,
+        authExpired: true,
+        error: 'Gmail session expired while verifying original thread.',
+      };
+    }
+    return {
+      found: false,
+      error: `Original Gmail thread (${cleanThreadId}) could not be verified (${res.status}). Manual review required.`,
+    };
+  }
+
+  const threadData = (await res.json()) as {
+    id: string;
+    messages?: GmailMessage[];
+  };
+  const messages = threadData.messages || [];
+  if (messages.length === 0) {
+    return {
+      found: false,
+      error: `Original Gmail thread (${cleanThreadId}) has no messages. Manual review required.`,
+    };
+  }
+
+  const lowerSender = senderEmail.toLowerCase();
+  const firstSubject = getHeader(messages[0]?.payload?.headers, 'Subject').trim();
+
+  // Prefer the latest non-bounce incoming message from the publisher
+  const incomingMessages = messages.filter((msg) => {
+    const from = getHeader(msg.payload?.headers, 'From').toLowerCase();
+    return (
+      from &&
+      !from.includes(lowerSender) &&
+      !from.includes('mailer-daemon') &&
+      !from.includes('postmaster')
+    );
+  });
+
+  const targetMsg =
+    incomingMessages[incomingMessages.length - 1] || messages[messages.length - 1];
+  const targetHeaders = targetMsg.payload?.headers;
+
+  const targetSubject = getHeader(targetHeaders, 'Subject').trim() || firstSubject;
+  const originalSubject = firstSubject || targetSubject;
+  const replySubject = originalSubject
+    ? /^re:/i.test(originalSubject)
+      ? originalSubject
+      : `Re: ${originalSubject}`
+    : '';
+
+  const messageIdHeader =
+    getHeader(targetHeaders, 'Message-ID') || getHeader(targetHeaders, 'Message-Id');
+  const existingRefs = getHeader(targetHeaders, 'References');
+  const references = [existingRefs, messageIdHeader]
+    .filter(Boolean)
+    .join(' ')
+    .trim();
+
+  const replyToHeader = getHeader(targetHeaders, 'Reply-To');
+  const fromHeader = getHeader(targetHeaders, 'From');
+  const toHeader = getHeader(messages[0]?.payload?.headers, 'To');
+
+  let recipientEmail = '';
+  if (incomingMessages.length > 0) {
+    recipientEmail =
+      extractEmailAddress(replyToHeader) || extractEmailAddress(fromHeader);
+  }
+  if (!recipientEmail) {
+    recipientEmail = extractEmailAddress(toHeader);
+  }
+
+  const sentBodies = messages
+    .filter((msg) => {
+      const from = getHeader(msg.payload?.headers, 'From').toLowerCase();
+      return !from || from.includes(lowerSender);
+    })
+    .map((msg) => extractPlainBody(msg.payload) || msg.snippet || '');
+
+  return {
+    found: true,
+    threadId: threadData.id,
+    originalSubject,
+    replySubject,
+    recipientEmail,
+    inReplyTo: messageIdHeader,
+    references,
+    sentBodies,
+  };
+}
+

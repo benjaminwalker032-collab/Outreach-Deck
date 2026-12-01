@@ -11,6 +11,8 @@ import {
 } from '../shared/timezone.ts';
 import type {
   ActivityLogEntry,
+  EmailHistoryEntry,
+  EmailHistoryStageLabel,
   FinalReportData,
   OriginalDataRow,
   OutreachSettings,
@@ -26,33 +28,33 @@ export const DEFAULT_SETTINGS: OutreachSettings = {
   dailyEmailLimit: 30,
   minDelayMinutes: 2,
   maxDelayMinutes: 6,
-  supervisedTestMode: true,
-  supervisedBatchSize: 5,
   requireFollowUpApproval: true,
+  autoNegotiateStage1: true,
+  autoNegotiateStage2: true,
+  autoNegotiateStage3: true,
+  autoDealConfirmation: true,
+  maxNegotiationBudgetPercent: 60,
   bounceRateThresholdPercent: 5,
   outreachPaused: false,
   pauseReason: '',
   respectBusinessHours: true,
   gmailDraftName: 'Guest Post Collaboration Opportunity',
-  englishSubject: 'Guest Post Collaboration Opportunity — {{domain}}',
-  englishBody: `Hello {{domain}} Editorial Team,
+  englishSubject: 'Guest Post Inquiry — {{domain}}',
+  englishBody: `Hi {{domain}},
 
-I hope you are doing well. My name is {{senderName}}, and I manage editorial placements for clients in the {{category}} space.
+I’m interested in publishing guest posts on your website and establishing a long-term working relationship.
 
-I would love to explore a guest post or sponsored article collaboration on {{domain}}. Could you please share your pricing and editorial guidelines?
+Could you please share your current publishing rates and guest post guidelines? My key requirements are:
 
-For clarity, our standard publishing terms are:
-- Do-follow backlinks included within natural editorial context
-- Content indexed in Google
-- Article remains published live for at least 12 months
-- Payment processed promptly via PayPal or Payoneer
+1. Do-follow backlinks
+2. Google-indexed content
+3. Articles remain published for at least one year
+4. Payment via PayPal or Payoneer
 
-Thank you for your time, and I look forward to hearing from you.
+I look forward to hearing from you and exploring potential collaboration opportunities.
 
 Best regards,
-{{senderName}}
-{{senderCompany}} | {{senderEmail}}
-If you prefer not to receive future collaboration inquiries from us, please reply with "Opt out" and we will remove {{domain}} immediately.`,
+{{senderName}}`,
   spanishSubject: 'Propuesta de colaboración — Artículo invitado en {{domain}}',
   spanishBody: `Hola, equipo editorial de {{domain}}:
 
@@ -83,12 +85,119 @@ export function personalizeTemplate(
   const cleanCategory =
     site.category && site.category !== 'Unknown' ? site.category : 'editorial';
   return template
-    .replace(/\{\{domain\}\}/g, site.domainName)
-    .replace(/\{\{websiteUrl\}\}/g, site.websiteUrl)
-    .replace(/\{\{category\}\}/g, cleanCategory)
-    .replace(/\{\{senderName\}\}/g, settings.senderName || 'Benjamin Walker')
-    .replace(/\{\{senderCompany\}\}/g, settings.senderCompany || 'Editorial Outreach Desk')
-    .replace(/\{\{senderEmail\}\}/g, senderEmail || '');
+    .replace(/\{\{domain\}\}/gi, site.domainName)
+    .replace(/\[Domain Name\]/gi, site.domainName)
+    .replace(/\[domain\]/gi, site.domainName)
+    .replace(/\{\{websiteUrl\}\}/gi, site.websiteUrl)
+    .replace(/\{\{category\}\}/gi, cleanCategory)
+    .replace(/\{\{senderName\}\}/gi, settings.senderName || 'Benjamin Walker')
+    .replace(/\{\{senderCompany\}\}/gi, settings.senderCompany || 'Editorial Outreach Desk')
+    .replace(/\{\{senderEmail\}\}/gi, senderEmail || '');
+}
+
+export function computeDealStatus(site: WebsiteRow): string {
+  const stage = site.negotiationStage || 'None';
+  if (stage === 'Spreadsheet Archived' || site.spreadsheetVerifiedAtPKT) {
+    return 'Spreadsheet Archived';
+  }
+  if (stage === 'Deal Confirmed' || site.dealConfirmedAtPKT) {
+    return 'Deal Confirmed';
+  }
+  if (stage === 'Negotiation Rejected' || site.optedOut) {
+    return 'Negotiation Rejected';
+  }
+  if (stage === 'Manual Review Required') {
+    return 'Manual Review Required';
+  }
+  if (stage === 'Counteroffer Received' || stage === 'Awaiting Final Approval') {
+    return stage === 'Awaiting Final Approval'
+      ? 'Deal Confirmed (Pending Confirmation Email)'
+      : 'Counteroffer Received';
+  }
+  if (
+    stage === 'Stage 3 — Best Rate Requested' ||
+    stage === 'Stage 3 Sent'
+  ) {
+    return 'Stage 3 Sent';
+  }
+  if (
+    stage === 'Stage 2 — Offer Sent (35%)' ||
+    stage === 'Stage 2 — Second Offer Sent (35%)' ||
+    stage === 'Stage 2 Sent'
+  ) {
+    return 'Stage 2 Sent';
+  }
+  if (
+    stage === 'Stage 1 — Offer Sent (20%)' ||
+    stage === 'Stage 1 — Offer Sent' ||
+    stage === 'Stage 1 — Initial Offer Sent (20%)' ||
+    stage === 'Stage 1 Sent'
+  ) {
+    return 'Stage 1 Sent';
+  }
+  if (stage === 'Awaiting Publisher Response') {
+    return 'Awaiting Publisher Response';
+  }
+  if (site.emailStatus === 'Sent') {
+    return site.replyStatus === 'No Reply'
+      ? 'Initial Contact Sent'
+      : site.publisherCounteroffer
+        ? 'Counteroffer Received'
+        : 'Awaiting Publisher Response';
+  }
+  return site.dealStatus || 'Not Started';
+}
+
+export function detectStageLabelFromEmail(
+  direction: 'Outgoing' | 'Incoming',
+  body: string,
+  subject: string
+): EmailHistoryStageLabel {
+  if (direction === 'Incoming') return 'Publisher Reply';
+  const lowerBody = (body || '').toLowerCase();
+  const lowerSubj = (subject || '').toLowerCase();
+  if (lowerBody.includes('we agree to the rate of')) return 'Deal Confirmation';
+  if (lowerBody.includes('best discounted rate for long-term cooperation')) {
+    return 'Stage 3 (Best Rate)';
+  }
+  if (lowerBody.includes('per post and look forward to building a lasting collaboration')) {
+    return 'Stage 2 (35%)';
+  }
+  if (lowerBody.includes('would you be willing to offer this placement for')) {
+    return 'Stage 1 (20%)';
+  }
+  if (lowerSubj.startsWith('re:') && lowerBody.includes('follow up')) {
+    return 'Follow-Up #1';
+  }
+  return 'Initial Contact';
+}
+
+export function mergeEmailHistory(
+  existing: EmailHistoryEntry[] | undefined,
+  additions: EmailHistoryEntry[]
+): EmailHistoryEntry[] {
+  const map = new Map<string, EmailHistoryEntry>();
+  const makeFallbackKey = (item: EmailHistoryEntry) =>
+    `${item.direction}|${item.timestampPKT}|${item.body.trim().slice(0, 100)}`;
+
+  for (const item of existing || []) {
+    map.set(item.id || makeFallbackKey(item), item);
+  }
+  for (const item of additions) {
+    const idKey = item.id || makeFallbackKey(item);
+    // Check if an equivalent entry with fallback key already exists
+    const dupByContent = Array.from(map.values()).find(
+      (prev) =>
+        prev.id === item.id ||
+        (prev.direction === item.direction &&
+          prev.body.trim() === item.body.trim() &&
+          prev.timestampPKT === item.timestampPKT)
+    );
+    if (!dupByContent) {
+      map.set(idKey, item);
+    }
+  }
+  return Array.from(map.values());
 }
 
 export function buildFollowUpDraftText(
@@ -197,6 +306,13 @@ export function deduplicateAndBuildRows(
       remarks: `Imported from ${sourceLabel} on ${nowPKT}`,
       replyStatus: 'No Reply',
       quotedPrice: '',
+      finalPrice: '',
+      negotiationStage: 'None',
+      negotiationOffer: '',
+      negotiationStage2Offer: '',
+      publisherCounteroffer: '',
+      negotiationResponse: '',
+      negotiationOutcome: 'In Progress',
       termsOffered: '',
       nextFollowUpDate: '',
       fitScore: 'Unscored',
@@ -244,6 +360,7 @@ export function computeFinalReport(
   originalRows: OriginalDataRow[]
 ): FinalReportData {
   const researched = sites.filter((s) => s.researchStatus === 'Researched').length;
+  const failedResearch = sites.filter((s) => s.researchStatus === 'Failed').length;
   const inaccessible = sites.filter(
     (s) => s.researchStatus === 'Website Inaccessible'
   ).length;
@@ -251,7 +368,7 @@ export function computeFinalReport(
     (s) => s.researchStatus === 'Needs Manual Research'
   ).length;
   const pendingResearch = sites.filter((s) => s.researchStatus === 'Pending').length;
-  const accessible = sites.length - inaccessible - pendingResearch;
+  const accessible = sites.length - inaccessible - failedResearch - pendingResearch;
 
   const confirmedCountries = new Set<string>();
   let countriesIdentifiedCount = 0;
@@ -335,6 +452,7 @@ export function computeFinalReport(
       researched,
       accessible: Math.max(0, accessible),
       inaccessible,
+      failed: failedResearch,
       pending: pendingResearch,
     },
     collection: {
@@ -408,6 +526,17 @@ export function exportOutreachExcel(
     Remarks: s.remarks,
     'Reply Status': s.replyStatus,
     'Quoted Price': s.quotedPrice,
+    'Stage 1 Offer (20%)': s.negotiationOffer || '',
+    'Stage 2 Offer (35%)': s.negotiationStage2Offer || '',
+    'Stage 3 Quoted Rate': s.negotiationStage3Rate || '',
+    'Publisher Counteroffer': s.publisherCounteroffer || '',
+    'Negotiation Stage': s.negotiationStage || 'None',
+    'Negotiation Response': s.negotiationResponse || '',
+    'Negotiation Status': s.negotiationOutcome || 'In Progress',
+    'Final Price': s.finalPrice || '',
+    'Payment Method': s.paymentMethod || '',
+    'Backlink Terms': s.backlinkTerms || '',
+    'Deal Confirmed Date': s.dealConfirmedAtPKT || '',
     'Terms Offered': s.termsOffered,
     'Next Follow-Up Date (PKT)': s.nextFollowUpDate,
     'Follow-Up Count': s.followUpCount,
@@ -417,6 +546,20 @@ export function exportOutreachExcel(
     wb,
     XLSX.utils.json_to_sheet(masterRows),
     'Outreach Master'
+  );
+
+  const finalResultsRows = sites.map((s) => ({
+    'Website URL': s.websiteUrl,
+    'Domain Name': s.domainName,
+    Country: s.country || 'Unknown',
+    'Quoted Price': s.quotedPrice || '',
+    'Final Price': s.finalPrice || '',
+    Category: s.category || 'Unknown',
+  }));
+  XLSX.utils.book_append_sheet(
+    wb,
+    XLSX.utils.json_to_sheet(finalResultsRows),
+    'Final Results'
   );
 
   const origData = originalRows.map((o) => ({
@@ -495,6 +638,17 @@ export function exportOutreachCsv(sites: WebsiteRow[]): void {
     Remarks: s.remarks,
     'Reply Status': s.replyStatus,
     'Quoted Price': s.quotedPrice,
+    'Stage 1 Offer (20%)': s.negotiationOffer || '',
+    'Stage 2 Offer (35%)': s.negotiationStage2Offer || '',
+    'Stage 3 Quoted Rate': s.negotiationStage3Rate || '',
+    'Publisher Counteroffer': s.publisherCounteroffer || '',
+    'Negotiation Stage': s.negotiationStage || 'None',
+    'Negotiation Response': s.negotiationResponse || '',
+    'Negotiation Status': s.negotiationOutcome || 'In Progress',
+    'Final Price': s.finalPrice || '',
+    'Payment Method': s.paymentMethod || '',
+    'Backlink Terms': s.backlinkTerms || '',
+    'Deal Confirmed Date': s.dealConfirmedAtPKT || '',
     'Terms Offered': s.termsOffered,
     'Next Follow-Up Date': s.nextFollowUpDate,
   }));

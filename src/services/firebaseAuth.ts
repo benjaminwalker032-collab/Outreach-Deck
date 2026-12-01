@@ -57,10 +57,22 @@ export const googleSignIn = async (): Promise<{
     const result = await signInWithPopup(auth, provider);
     const credential = GoogleAuthProvider.credentialFromResult(result);
     if (!credential?.accessToken) {
-      throw new Error('Could not obtain Google Workspace access token.');
+      throw new Error('Could not obtain Google Workspace access token. Please try signing in again and grant all requested permissions.');
     }
     cachedAccessToken = credential.accessToken;
     return { user: result.user, accessToken: cachedAccessToken };
+  } catch (err: unknown) {
+    const code = (err as { code?: string })?.code;
+    if (code === 'auth/popup-blocked') {
+      throw new Error('Sign-in popup was blocked by your browser. Please allow popups for this site and try again.');
+    }
+    if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+      throw new Error('Google sign-in popup was closed before completing.');
+    }
+    if (code === 'auth/unauthorized-domain') {
+      throw new Error(`This domain (${window.location.hostname}) is not authorized in Firebase Auth.`);
+    }
+    throw err;
   } finally {
     isSigningIn = false;
   }

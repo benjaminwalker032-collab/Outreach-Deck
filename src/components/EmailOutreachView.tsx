@@ -1,18 +1,21 @@
 import React, { useState } from 'react';
 import {
+  AlertCircle,
   Check,
   Clock,
   Edit3,
   FileText,
+  Loader2,
   Mail,
   Play,
+  RotateCcw,
   Send,
   ShieldAlert,
   SkipForward,
   Square,
 } from 'lucide-react';
 import { getRecipientBusinessHoursInfo } from '../shared/timezone.ts';
-import { personalizeTemplate } from '../services/outreachUtils.ts';
+import { DEFAULT_SETTINGS, personalizeTemplate } from '../services/outreachUtils.ts';
 import type {
   OutreachDraft,
   OutreachSettings,
@@ -25,8 +28,10 @@ interface EmailOutreachViewProps {
   drafts: OutreachDraft[];
   settings: OutreachSettings;
   connectedEmail: string | null;
+  hasGmailToken: boolean;
   draftLoadStatus: string;
   sentToday: number;
+  sendingDraftId: string | null;
   isSendingQueue: boolean;
   queueCountdownSec: number | null;
   onLoadGmailDraft: () => void;
@@ -35,10 +40,10 @@ interface EmailOutreachViewProps {
   onUpdateDraft: (draftId: string, patch: Partial<OutreachDraft>) => void;
   onApproveDraft: (draftId: string) => void;
   onSkipDraft: (draftId: string) => void;
+  onRetryDraft: (draftId: string) => void;
   onSendApprovedSingle: (draft: OutreachDraft) => void;
   onStartPacedQueue: () => void;
   onStopPacedQueue: () => void;
-  onEnableFullAutomation: () => void;
   onRequireSignIn: () => void;
 }
 
@@ -47,8 +52,10 @@ export const EmailOutreachView: React.FC<EmailOutreachViewProps> = ({
   drafts,
   settings,
   connectedEmail,
+  hasGmailToken,
   draftLoadStatus,
   sentToday,
+  sendingDraftId,
   isSendingQueue,
   queueCountdownSec,
   onLoadGmailDraft,
@@ -57,10 +64,10 @@ export const EmailOutreachView: React.FC<EmailOutreachViewProps> = ({
   onUpdateDraft,
   onApproveDraft,
   onSkipDraft,
+  onRetryDraft,
   onSendApprovedSingle,
   onStartPacedQueue,
   onStopPacedQueue,
-  onEnableFullAutomation,
   onRequireSignIn,
 }) => {
   const [templateLang, setTemplateLang] = useState<'en' | 'es'>('en');
@@ -77,14 +84,6 @@ export const EmailOutreachView: React.FC<EmailOutreachViewProps> = ({
       d.approvalStatus === 'Failed' ||
       d.approvalStatus === 'Skipped'
   );
-
-  const testBatchSites = sites.slice(0, settings.supervisedBatchSize);
-  const testBatchDone =
-    settings.supervisedTestMode &&
-    testBatchSites.length > 0 &&
-    testBatchSites.every((s) => s.researchStatus !== 'Pending') &&
-    testBatchSites.every((s) => s.emailStatus !== 'Not Started') &&
-    pendingOrApprovedDrafts.length === 0;
 
   const handleToggleDraftLanguage = (draft: OutreachDraft, nextLang: SiteLanguage) => {
     const site = sites.find((s) => s.id === draft.siteId);
@@ -117,24 +116,18 @@ export const EmailOutreachView: React.FC<EmailOutreachViewProps> = ({
               ({connectedEmail || 'Gmail not connected'}) · Today (PKT):{' '}
               <span className="font-mono-tabular font-medium text-slate-800">
                 {sentToday}/{settings.dailyEmailLimit}
-              </span>{' '}
-              · Mode:{' '}
-              <span className="font-medium text-blue-700">
-                {settings.supervisedTestMode
-                  ? `Supervised Test (First ${settings.supervisedBatchSize} sites)`
-                  : 'Full Automation'}
               </span>
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            {!connectedEmail ? (
+            {!connectedEmail || !hasGmailToken ? (
               <button
                 type="button"
                 onClick={onRequireSignIn}
                 className="rounded-md bg-blue-700 px-3.5 py-2 text-xs font-medium text-white hover:bg-blue-800 whitespace-nowrap"
               >
-                Connect Gmail to Send
+                {connectedEmail ? 'Authorize Gmail Session' : 'Connect Gmail to Send'}
               </button>
             ) : (
               <button
@@ -165,6 +158,26 @@ export const EmailOutreachView: React.FC<EmailOutreachViewProps> = ({
           </div>
         </div>
 
+        {(!connectedEmail || !hasGmailToken) && (
+          <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-md border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-900">
+            <div className="flex items-center gap-2">
+              <AlertCircle className="h-4 w-4 shrink-0 text-amber-700" />
+              <span>
+                {!connectedEmail
+                  ? 'Sign in with your Google account to send outreach emails via Gmail.'
+                  : 'Your Gmail sending session expired or needs re-authorization before emails can be sent.'}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={onRequireSignIn}
+              className="rounded border border-amber-300 bg-white px-2.5 py-1 text-xs font-medium text-amber-900 hover:bg-amber-100 whitespace-nowrap"
+            >
+              {connectedEmail ? 'Reconnect Gmail' : 'Sign in with Google'}
+            </button>
+          </div>
+        )}
+
         {draftLoadStatus && (
           <p className="mt-3 text-xs text-slate-600">{draftLoadStatus}</p>
         )}
@@ -179,70 +192,59 @@ export const EmailOutreachView: React.FC<EmailOutreachViewProps> = ({
         )}
       </div>
 
-      {/* Test Batch Graduation Summary */}
-      {testBatchDone && (
-        <div className="flex flex-wrap items-center justify-between gap-4 rounded-lg border border-emerald-200 bg-emerald-50 p-5">
-          <div>
-            <h3 className="text-sm font-semibold text-emerald-950">
-              Supervised 5-Site Test Complete
-            </h3>
-            <p className="mt-1 text-xs text-emerald-800">
-              Sent:{' '}
-              <span className="font-mono-tabular font-medium">
-                {testBatchSites.filter((s) => s.emailStatus === 'Sent').length}
-              </span>{' '}
-              · Skipped:{' '}
-              <span className="font-mono-tabular font-medium">
-                {testBatchSites.filter((s) => s.emailStatus.startsWith('Skipped')).length}
-              </span>{' '}
-              · Failed:{' '}
-              <span className="font-mono-tabular font-medium">
-                {testBatchSites.filter((s) => s.emailStatus === 'Failed').length}
-              </span>
-              . Would you like to enable full automation for up to {settings.dailyResearchLimit} sites/day and {settings.dailyEmailLimit} emails/day?
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={onEnableFullAutomation}
-            className="rounded-md bg-emerald-700 px-4 py-2 text-xs font-medium text-white hover:bg-emerald-800 whitespace-nowrap"
-          >
-            Enable Full Automation
-          </button>
-        </div>
-      )}
-
       {/* Template Editor Drawer */}
       {showTemplates && (
         <div className="rounded-lg border border-slate-200 bg-white p-6">
-          <div className="flex items-center justify-between border-b border-slate-200 pb-3">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-3">
             <div>
               <h3 className="text-sm font-semibold text-slate-900">
                 Outreach Templates (EN / ES)
               </h3>
               <p className="text-xs text-slate-500">
-                Placeholders: {'{{domain}}'}, {'{{category}}'}, {'{{senderName}}'}, {'{{senderEmail}}'}
+                Placeholders: {'{{domain}}'}, {'[Domain Name]'}, {'{{category}}'}, {'{{senderName}}'}, {'{{senderEmail}}'}
               </p>
             </div>
-            <div className="flex gap-1 rounded-md bg-slate-100 p-1">
+            <div className="flex items-center gap-2">
               <button
                 type="button"
-                onClick={() => setTemplateLang('en')}
-                className={`rounded px-3 py-1 text-xs font-medium ${
-                  templateLang === 'en' ? 'bg-white text-slate-900' : 'text-slate-600'
-                }`}
+                onClick={() =>
+                  onUpdateSettings(
+                    templateLang === 'en'
+                      ? {
+                          englishSubject: DEFAULT_SETTINGS.englishSubject,
+                          englishBody: DEFAULT_SETTINGS.englishBody,
+                        }
+                      : {
+                          spanishSubject: DEFAULT_SETTINGS.spanishSubject,
+                          spanishBody: DEFAULT_SETTINGS.spanishBody,
+                        }
+                  )
+                }
+                className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
               >
-                English
+                <RotateCcw className="h-3 w-3" />
+                Reset Default
               </button>
-              <button
-                type="button"
-                onClick={() => setTemplateLang('es')}
-                className={`rounded px-3 py-1 text-xs font-medium ${
-                  templateLang === 'es' ? 'bg-white text-slate-900' : 'text-slate-600'
-                }`}
-              >
-                Español
-              </button>
+              <div className="flex gap-1 rounded-md bg-slate-100 p-1">
+                <button
+                  type="button"
+                  onClick={() => setTemplateLang('en')}
+                  className={`rounded px-3 py-1 text-xs font-medium ${
+                    templateLang === 'en' ? 'bg-white text-slate-900' : 'text-slate-600'
+                  }`}
+                >
+                  English
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTemplateLang('es')}
+                  className={`rounded px-3 py-1 text-xs font-medium ${
+                    templateLang === 'es' ? 'bg-white text-slate-900' : 'text-slate-600'
+                  }`}
+                >
+                  Español
+                </button>
+              </div>
             </div>
           </div>
 
@@ -267,7 +269,7 @@ export const EmailOutreachView: React.FC<EmailOutreachViewProps> = ({
             <div>
               <label className="block text-xs font-medium text-slate-700">Body</label>
               <textarea
-                rows={10}
+                rows={12}
                 value={templateLang === 'en' ? settings.englishBody : settings.spanishBody}
                 onChange={(e) =>
                   onUpdateSettings(
@@ -311,12 +313,18 @@ export const EmailOutreachView: React.FC<EmailOutreachViewProps> = ({
           ) : (
             <button
               type="button"
-              disabled={!connectedEmail || settings.outreachPaused}
-              onClick={onStartPacedQueue}
+              disabled={settings.outreachPaused || Boolean(sendingDraftId)}
+              onClick={
+                !connectedEmail || !hasGmailToken
+                  ? onRequireSignIn
+                  : onStartPacedQueue
+              }
               className="inline-flex items-center gap-1.5 rounded-md bg-blue-700 px-4 py-2 text-xs font-medium text-white hover:bg-blue-800 disabled:opacity-50 whitespace-nowrap"
             >
               <Play className="h-3.5 w-3.5" />
-              Start Paced Send Queue
+              {!connectedEmail || !hasGmailToken
+                ? 'Authorize Gmail to Start Queue'
+                : 'Start Paced Send Queue'}
             </button>
           )}
         </div>
@@ -357,6 +365,14 @@ export const EmailOutreachView: React.FC<EmailOutreachViewProps> = ({
                       <span className="text-xs text-slate-600">
                         {draft.country} ({draft.category})
                       </span>
+                      {draft.isNegotiation && (
+                        <>
+                          <span className="text-slate-400">·</span>
+                          <span className="rounded bg-blue-50 px-2 py-0.5 text-xs font-medium text-blue-800">
+                            Negotiation Stage {draft.negotiationStage || 1} ({draft.negotiationOffer})
+                          </span>
+                        </>
+                      )}
                       {draft.isFollowUp && (
                         <>
                           <span className="text-slate-400">·</span>
@@ -394,30 +410,32 @@ export const EmailOutreachView: React.FC<EmailOutreachViewProps> = ({
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2">
-                    <div className="flex rounded-md border border-slate-200 bg-slate-50 p-0.5 text-xs">
-                      <button
-                        type="button"
-                        onClick={() => handleToggleDraftLanguage(draft, 'en')}
-                        className={`rounded px-2 py-1 font-medium ${
-                          draft.language === 'en'
-                            ? 'bg-white text-slate-900'
-                            : 'text-slate-600'
-                        }`}
-                      >
-                        EN
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleToggleDraftLanguage(draft, 'es')}
-                        className={`rounded px-2 py-1 font-medium ${
-                          draft.language === 'es'
-                            ? 'bg-white text-slate-900'
-                            : 'text-slate-600'
-                        }`}
-                      >
-                        ES
-                      </button>
-                    </div>
+                    {!draft.isNegotiation && (
+                      <div className="flex rounded-md border border-slate-200 bg-slate-50 p-0.5 text-xs">
+                        <button
+                          type="button"
+                          onClick={() => handleToggleDraftLanguage(draft, 'en')}
+                          className={`rounded px-2 py-1 font-medium ${
+                            draft.language === 'en'
+                              ? 'bg-white text-slate-900'
+                              : 'text-slate-600'
+                          }`}
+                        >
+                          EN
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleToggleDraftLanguage(draft, 'es')}
+                          className={`rounded px-2 py-1 font-medium ${
+                            draft.language === 'es'
+                              ? 'bg-white text-slate-900'
+                              : 'text-slate-600'
+                          }`}
+                        >
+                          ES
+                        </button>
+                      </div>
+                    )}
 
                     <button
                       type="button"
@@ -443,12 +461,28 @@ export const EmailOutreachView: React.FC<EmailOutreachViewProps> = ({
 
                     <button
                       type="button"
-                      disabled={!connectedEmail || settings.outreachPaused}
-                      onClick={() => onSendApprovedSingle(draft)}
+                      disabled={
+                        settings.outreachPaused ||
+                        isSendingQueue ||
+                        sendingDraftId === draft.id
+                      }
+                      onClick={() =>
+                        !connectedEmail || !hasGmailToken
+                          ? onRequireSignIn()
+                          : onSendApprovedSingle(draft)
+                      }
                       className="inline-flex items-center gap-1 rounded-md bg-blue-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-800 disabled:opacity-50 whitespace-nowrap"
                     >
-                      <Send className="h-3.5 w-3.5" />
-                      Send Now
+                      {sendingDraftId === draft.id ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Send className="h-3.5 w-3.5" />
+                      )}
+                      {sendingDraftId === draft.id
+                        ? 'Sending...'
+                        : !connectedEmail || !hasGmailToken
+                          ? 'Authorize & Send'
+                          : 'Send Now'}
                     </button>
 
                     <button
@@ -542,17 +576,29 @@ export const EmailOutreachView: React.FC<EmailOutreachViewProps> = ({
                     <span className="ml-2 text-rose-700">({d.errorReason})</span>
                   )}
                 </div>
-                <span
-                  className={`font-medium ${
-                    d.approvalStatus === 'Sent'
-                      ? 'text-emerald-700'
-                      : d.approvalStatus === 'Failed'
-                        ? 'text-rose-700'
-                        : 'text-slate-500'
-                  }`}
-                >
-                  {d.approvalStatus}
-                </span>
+                <div className="flex items-center gap-3">
+                  {d.approvalStatus === 'Failed' && (
+                    <button
+                      type="button"
+                      onClick={() => onRetryDraft(d.id)}
+                      className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                    >
+                      <RotateCcw className="h-3 w-3" />
+                      Retry
+                    </button>
+                  )}
+                  <span
+                    className={`font-medium ${
+                      d.approvalStatus === 'Sent'
+                        ? 'text-emerald-700'
+                        : d.approvalStatus === 'Failed'
+                          ? 'text-rose-700'
+                          : 'text-slate-500'
+                    }`}
+                  >
+                    {d.approvalStatus}
+                  </span>
+                </div>
               </div>
             ))}
           </div>

@@ -25,10 +25,11 @@ interface DashboardViewProps {
   settings: OutreachSettings;
   sheetConfig: SheetConfig;
   connectedEmail: string | null;
+  isResearching: boolean;
+  hasCompletedInitialResearch: boolean;
   onNavigate: (tab: 'dashboard' | 'websites' | 'research' | 'outreach' | 'inbox' | 'report' | 'settings') => void;
   onOpenImport: () => void;
-  onRunTestBatch: () => void;
-  onEnableFullAutomation: () => void;
+  onRunResearchAll: () => void;
   onSignIn: () => void;
 }
 
@@ -40,28 +41,17 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   settings,
   sheetConfig,
   connectedEmail,
+  isResearching,
+  hasCompletedInitialResearch,
   onNavigate,
   onOpenImport,
-  onRunTestBatch,
-  onEnableFullAutomation,
+  onRunResearchAll,
   onSignIn,
 }) => {
   const daily = getDailyStatsPKT(sites, activityLog);
   const report = computeFinalReport(sites, originalRows);
   const pendingApprovals = drafts.filter((d) => d.approvalStatus === 'Pending Approval').length;
-  const testBatchSites = sites.slice(0, settings.supervisedBatchSize);
-  const testResearchedCount = testBatchSites.filter(
-    (s) => s.researchStatus !== 'Pending'
-  ).length;
-  const testReviewedOrSentCount = testBatchSites.filter(
-    (s) => s.emailStatus !== 'Not Started'
-  ).length;
-  const testBatchReadyToGraduate =
-    settings.supervisedTestMode &&
-    testBatchSites.length > 0 &&
-    testResearchedCount === testBatchSites.length &&
-    testReviewedOrSentCount === testBatchSites.length &&
-    pendingApprovals === 0;
+  const unresearchedCount = sites.filter((s) => s.researchStatus !== 'Researched').length;
 
   return (
     <div className="space-y-6">
@@ -103,7 +93,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </span>
           </div>
           <p className="mt-2 text-xs text-slate-500">
-            {report.research.pending} pending · {report.pending.manualResearchNeeded} manual
+            {report.research.pending} pending · {report.research.failed} failed · {report.pending.manualResearchNeeded} manual
           </p>
         </div>
 
@@ -151,42 +141,26 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               {pendingApprovals}
             </span>
             <span className="text-xs font-medium text-blue-700">
-              {settings.supervisedTestMode ? 'Supervised Test' : 'Full Automation'}
+              Asia/Karachi (PKT)
             </span>
           </div>
           <p className="mt-2 text-xs text-slate-500">
-            Nothing sends without explicit review
+            Review and approve drafts before sending
           </p>
         </div>
       </div>
 
-      {/* Main Split: Mode Control & Quick Workflow + Recent Activity */}
+      {/* Main Split: Workspace Overview + Recent Activity */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
         <div className="space-y-6 lg:col-span-7">
-          {/* Supervised Test Mode / Onboarding Card */}
           <div className="rounded-lg border border-slate-200 bg-white p-6">
-            <div className="flex flex-wrap items-start justify-between gap-4">
-              <div>
-                <h2 className="text-base font-semibold text-slate-900">
-                  {settings.supervisedTestMode
-                    ? `Supervised Test Mode (First ${settings.supervisedBatchSize} Sites)`
-                    : 'Full Outreach Automation Active'}
-                </h2>
-                <p className="mt-1 text-sm text-slate-600">
-                  {settings.supervisedTestMode
-                    ? 'Research and email drafting run on the first 5 sites only. Review and approve every preview before anything is sent.'
-                    : `Daily capacity set to ${settings.dailyResearchLimit} research sites and ${settings.dailyEmailLimit} outreach emails with 2–6 minute gaps.`}
-                </p>
-              </div>
-              {testBatchReadyToGraduate && (
-                <button
-                  type="button"
-                  onClick={onEnableFullAutomation}
-                  className="rounded-md bg-blue-700 px-4 py-2 text-xs font-medium text-white hover:bg-blue-800 whitespace-nowrap"
-                >
-                  Enable Full Automation
-                </button>
-              )}
+            <div>
+              <h2 className="text-base font-semibold text-slate-900">
+                Outreach Pipeline Overview
+              </h2>
+              <p className="mt-1 text-sm text-slate-600">
+                Daily capacity set to {settings.dailyResearchLimit} research sites and {settings.dailyEmailLimit} outreach emails with {settings.minDelayMinutes}–{settings.maxDelayMinutes} minute gaps.
+              </p>
             </div>
 
             <div className="mt-5 grid grid-cols-1 gap-3 border-t border-slate-100 pt-5 sm:grid-cols-3">
@@ -215,12 +189,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 </p>
               </div>
               <div>
-                <p className="text-xs text-slate-500">Test Batch Progress</p>
+                <p className="text-xs text-slate-500">Research Progress</p>
                 <p className="mt-1 font-mono-tabular text-sm font-medium text-slate-900">
-                  {testResearchedCount}/{Math.max(testBatchSites.length, settings.supervisedBatchSize)} researched
+                  {report.research.researched}/{sites.length} researched
                 </p>
                 <p className="mt-0.5 font-mono-tabular text-xs text-slate-500">
-                  {testReviewedOrSentCount}/{Math.max(testBatchSites.length, settings.supervisedBatchSize)} email actions
+                  {unresearchedCount} remaining ({report.research.pending} pending · {report.research.failed} failed)
                 </p>
               </div>
             </div>
@@ -236,12 +210,20 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               </button>
               <button
                 type="button"
-                onClick={onRunTestBatch}
-                disabled={sites.length === 0}
+                onClick={onRunResearchAll}
+                disabled={sites.length === 0 || isResearching}
                 className="inline-flex items-center gap-2 rounded-md bg-blue-700 px-4 py-2 text-sm font-medium text-white hover:bg-blue-800 disabled:opacity-50 whitespace-nowrap"
               >
                 <Search className="h-4 w-4" />
-                {settings.supervisedTestMode ? 'Research First 5 Sites' : 'Run Research Queue'}
+                {isResearching
+                  ? 'Researching...'
+                  : hasCompletedInitialResearch
+                    ? unresearchedCount > 0
+                      ? `Again Research (${unresearchedCount})`
+                      : 'Again Research'
+                    : unresearchedCount > 0
+                      ? `Research All (${unresearchedCount})`
+                      : 'Research All'}
               </button>
               <button
                 type="button"

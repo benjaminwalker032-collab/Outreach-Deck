@@ -1,7 +1,8 @@
 import dns from 'node:dns/promises';
 import net from 'node:net';
 import * as cheerio from 'cheerio';
-import { analyzeSiteContentWithGemini } from './gemini.ts';
+import { analyzeSiteContentWithGemini, deterministicFallbackAnalysis } from './gemini.ts';
+import { normalizeCountryName } from '../src/shared/countryUtils.ts';
 import { normalizeWebsiteUrl, rankAndFilterEmails } from '../src/shared/urlUtils.ts';
 import { formatPKTDateTime } from '../src/shared/timezone.ts';
 import type { FitScore, ResearchStatus, SiteLanguage } from '../src/shared/types.ts';
@@ -66,10 +67,10 @@ async function assertSafeExternalUrl(rawUrl: string): Promise<URL> {
 
 async function safeFetchPage(
   targetUrl: string,
-  timeoutMs: number = 9000
+  timeoutMs: number = 10000
 ): Promise<{ ok: boolean; status: number; finalUrl: string; html: string; error?: string }> {
   let currentUrl = targetUrl;
-  for (let hop = 0; hop < 4; hop++) {
+  for (let hop = 0; hop < 5; hop++) {
     let parsed: URL;
     try {
       parsed = await assertSafeExternalUrl(currentUrl);
@@ -92,9 +93,12 @@ async function safeFetchPage(
         signal: controller.signal,
         headers: {
           'User-Agent':
-            'Mozilla/5.0 (compatible; OutreachDeskResearchBot/1.0; +https://outreachdesk.local)',
-          Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-          'Accept-Language': 'es-ES,es;q=0.9,en;q=0.8',
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+          Accept:
+            'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+          'Accept-Language': 'en-US,en;q=0.9,es-ES;q=0.8,es;q=0.7',
+          'Cache-Control': 'no-cache',
+          'Upgrade-Insecure-Requests': '1',
         },
       });
 
@@ -170,55 +174,297 @@ async function safeFetchPage(
 }
 
 const EMAIL_TEXT_REGEX = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g;
+const OBFUSCATED_EMAIL_REGEX =
+  /([a-zA-Z0-9._%+-]+)\s*(?:\[at\]|\(at\)|\{at\}|\[@\]|\(a\)|\bat\b|\[arroba\]|\(arroba\)|\barroba\b|\[chiocciola\]|\(chiocciola\)|\[arobase\]|\(arobase\)|@)\s*([a-zA-Z0-9-]+(?:\s*(?:\[dot\]|\(dot\)|\{dot\}|\[punto\]|\(punto\)|\[point\]|\(point\)|\.)\s*[a-zA-Z0-9-]+)*)\s*(?:\[dot\]|\(dot\)|\{dot\}|\[punto\]|\(punto\)|\[point\]|\(point\)|\.)\s*([a-zA-Z]{2,10})/gi;
 
-const TARGET_LINK_KEYWORDS = [
-  'about',
-  'quienes-somos',
-  'sobre-nosotros',
-  'nosotros',
-  'contact',
-  'contacto',
-  'contactar',
-  'advertise',
-  'publicidad',
-  'anunciate',
-  'media-kit',
-  'sponsored',
-  'write-for-us',
-  'guest-post',
-  'colabora',
-  'escribe',
-  'editorial',
-  'redaccion',
-  'aviso-legal',
-  'legal',
-  'privacidad',
-  'privacy',
-  'imprint',
-  'impressum',
+function decodeHtmlEmailEntities(input: string): string {
+  return input
+    .replace(/&#0*64;|&#x0*40;|&commat;/gi, '@')
+    .replace(/&#0*46;|&#x0*2e;|&period;/gi, '.')
+    .replace(/&#0*45;|&#x0*2d;/gi, '-')
+    .replace(/&#0*95;|&#x0*5f;/gi, '_')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&');
+}
+
+function decodeCfEmail(encoded: string): string | null {
+  try {
+    const clean = encoded.trim();
+    if (clean.length < 4) return null;
+    const key = parseInt(clean.slice(0, 2), 16);
+    if (Number.isNaN(key)) return null;
+    let out = '';
+    for (let i = 2; i < clean.length; i += 2) {
+      const code = parseInt(clean.slice(i, i + 2), 16);
+      if (Number.isNaN(code)) return null;
+      out += String.fromCharCode(code ^ key);
+    }
+    return out.includes('@') ? out : null;
+  } catch {
+    return null;
+  }
+}
+
+const PRIORITY_LINK_RULES: Array<{ keyword: string; weight: number }> = [
+  { keyword: 'write-for-us', weight: 100 },
+  { keyword: 'guest-post', weight: 98 },
+  { keyword: 'escribe', weight: 96 },
+  { keyword: 'colabora', weight: 95 },
+  { keyword: 'colaboraciones', weight: 95 },
+  { keyword: 'collabora', weight: 95 },
+  { keyword: 'partenariat', weight: 95 },
+  { keyword: 'publicidad', weight: 94 },
+  { keyword: 'pubblicita', weight: 94 },
+  { keyword: 'publicite', weight: 94 },
+  { keyword: 'advertise', weight: 94 },
+  { keyword: 'werbung', weight: 94 },
+  { keyword: 'anuncie', weight: 93 },
+  { keyword: 'anunciate', weight: 92 },
+  { keyword: 'media-kit', weight: 90 },
+  { keyword: 'sponsored', weight: 88 },
+  { keyword: 'contacto', weight: 86 },
+  { keyword: 'contatti', weight: 86 },
+  { keyword: 'contatto', weight: 85 },
+  { keyword: 'contactez', weight: 86 },
+  { keyword: 'kontakt', weight: 86 },
+  { keyword: 'contato', weight: 86 },
+  { keyword: 'contact', weight: 85 },
+  { keyword: 'contactar', weight: 82 },
+  { keyword: 'scrivici', weight: 82 },
+  { keyword: 'redaccion', weight: 80 },
+  { keyword: 'redazione', weight: 80 },
+  { keyword: 'redaction', weight: 80 },
+  { keyword: 'redaktion', weight: 80 },
+  { keyword: 'editorial', weight: 78 },
+  { keyword: 'aviso-legal', weight: 78 },
+  { keyword: 'mentions-legales', weight: 78 },
+  { keyword: 'note-legali', weight: 78 },
+  { keyword: 'legal-notice', weight: 77 },
+  { keyword: 'imprint', weight: 76 },
+  { keyword: 'impressum', weight: 76 },
+  { keyword: 'quienes-somos', weight: 72 },
+  { keyword: 'chi-siamo', weight: 72 },
+  { keyword: 'qui-sommes-nous', weight: 72 },
+  { keyword: 'sobre-nosotros', weight: 70 },
+  { keyword: 'a-propos', weight: 70 },
+  { keyword: 'ueber-uns', weight: 70 },
+  { keyword: 'about', weight: 68 },
+  { keyword: 'nosotros', weight: 65 },
+  { keyword: 'team', weight: 62 },
+  { keyword: 'equipo', weight: 62 },
+  { keyword: 'legal', weight: 60 },
+  { keyword: 'privacidad', weight: 45 },
+  { keyword: 'privacy', weight: 45 },
 ];
 
 const FALLBACK_CANDIDATE_PATHS = [
   '/contacto',
   '/contact',
+  '/contact-us',
+  '/contatti',
+  '/contactez-nous',
+  '/kontakt',
   '/publicidad',
-  '/aviso-legal',
-  '/quienes-somos',
-  '/about',
+  '/pubblicita',
+  '/publicite',
+  '/advertise',
   '/write-for-us',
   '/colabora',
+  '/aviso-legal',
+  '/mentions-legales',
+  '/note-legali',
+  '/impressum',
+  '/quienes-somos',
+  '/chi-siamo',
+  '/qui-sommes-nous',
+  '/about',
+  '/about-us',
 ];
+
+function extractJsonLdSignals($: cheerio.CheerioAPI): {
+  emails: string[];
+  hints: string[];
+} {
+  const emails: string[] = [];
+  const hints: string[] = [];
+
+  $('script[type="application/ld+json"]').each((_, el) => {
+    const raw = $(el).text().trim();
+    if (!raw) return;
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      const stack: unknown[] = Array.isArray(parsed) ? [...parsed] : [parsed];
+      while (stack.length > 0) {
+        const node = stack.pop();
+        if (!node || typeof node !== 'object') continue;
+        const obj = node as Record<string, unknown>;
+        if (Array.isArray(obj['@graph'])) {
+          stack.push(...obj['@graph']);
+        }
+        if (typeof obj.email === 'string') {
+          emails.push(obj.email);
+        }
+        if (typeof obj['@type'] === 'string' && obj['@type']) {
+          hints.push(`type:${obj['@type']}`);
+        }
+        if (typeof obj.addressCountry === 'string' && obj.addressCountry) {
+          hints.push(`addressCountry:${obj.addressCountry}`);
+        } else if (
+          obj.addressCountry &&
+          typeof obj.addressCountry === 'object' &&
+          typeof (obj.addressCountry as Record<string, unknown>).name === 'string'
+        ) {
+          hints.push(
+            `addressCountry:${(obj.addressCountry as Record<string, unknown>).name as string}`
+          );
+        }
+        if (typeof obj.addressLocality === 'string' && obj.addressLocality) {
+          hints.push(`city:${obj.addressLocality}`);
+        }
+        for (const val of Object.values(obj)) {
+          if (val && typeof val === 'object' && !Array.isArray(val)) {
+            stack.push(val);
+          } else if (Array.isArray(val)) {
+            for (const item of val) {
+              if (item && typeof item === 'object') stack.push(item);
+            }
+          }
+        }
+      }
+    } catch {
+      // Ignore malformed JSON-LD
+    }
+  });
+
+  return { emails, hints: Array.from(new Set(hints)).slice(0, 10) };
+}
+
+function collectEmailsFromText(rawText: string, foundEmails: Set<string>): void {
+  const decoded = decodeHtmlEmailEntities(rawText);
+  const direct = decoded.match(EMAIL_TEXT_REGEX) || [];
+  for (const e of direct) foundEmails.add(e);
+
+  let obfMatch: RegExpExecArray | null;
+  OBFUSCATED_EMAIL_REGEX.lastIndex = 0;
+  while ((obfMatch = OBFUSCATED_EMAIL_REGEX.exec(decoded)) !== null) {
+    const local = obfMatch[1].trim();
+    const middle = obfMatch[2]
+      .replace(/\s*(?:\[dot\]|\(dot\)|\{dot\}|\[punto\]|\(punto\)|\[point\]|\(point\))\s*/gi, '.')
+      .replace(/\s+/g, '');
+    const tld = obfMatch[3].trim();
+    if (local && middle && tld) {
+      foundEmails.add(`${local}@${middle}.${tld}`);
+    }
+  }
+}
 
 function extractPageSignals(html: string, pageUrl: string, baseHostname: string) {
   const $ = cheerio.load(html);
   const title = $('title').first().text().trim().slice(0, 180);
   const htmlLang = ($('html').attr('lang') || '').trim();
+  const metaDescription = (
+    $('meta[name="description"]').attr('content') ||
+    $('meta[property="og:description"]').attr('content') ||
+    ''
+  )
+    .trim()
+    .slice(0, 360);
+  const metaKeywords = ($('meta[name="keywords"]').attr('content') || '').trim().slice(0, 240);
+
+  const countrySignals = new Set<string>();
+  const ogLocale = ($('meta[property="og:locale"]').attr('content') || '').trim();
+  if (ogLocale) countrySignals.add(`ogLocale:${ogLocale}`);
+  const geoCountry = (
+    $('meta[name="geo.country"]').attr('content') ||
+    $('meta[name="country"]').attr('content') ||
+    ''
+  ).trim();
+  if (geoCountry) countrySignals.add(`geoCountry:${geoCountry}`);
+  const geoPlace = ($('meta[name="geo.placename"]').attr('content') || '').trim();
+  if (geoPlace) countrySignals.add(`geoPlacename:${geoPlace}`);
+
+  $('link[rel="alternate"][hreflang]').each((_, el) => {
+    const hl = ($(el).attr('hreflang') || '').trim();
+    if (hl && (hl.includes('-') || hl.includes('_'))) {
+      countrySignals.add(`hreflang:${hl}`);
+    }
+  });
+
+  $('a[href^="tel:"]').each((_, el) => {
+    const tel = ($(el).attr('href') || '').replace(/^tel:/i, '').trim();
+    if (tel.startsWith('+') || tel.startsWith('00')) {
+      const normalizedTel = tel.startsWith('00') ? `+${tel.slice(2)}` : tel;
+      countrySignals.add(`tel:${normalizedTel.slice(0, 16)}`);
+    }
+  });
+
+  // Navigation items give strong editorial category clues
+  const navSet = new Set<string>();
+  $('nav a, header nav a, [role="navigation"] a').each((_, el) => {
+    const label = $(el).text().replace(/\s+/g, ' ').trim();
+    if (label && label.length >= 3 && label.length <= 36) {
+      navSet.add(label);
+    }
+  });
+  const navCategories = Array.from(navSet).slice(0, 20);
 
   const foundEmails = new Set<string>();
-  $('a[href^="mailto:"]').each((_, el) => {
+
+  // 1. JSON-LD & application/json blocks before stripping <script>
+  const jsonLd = extractJsonLdSignals($);
+  for (const e of jsonLd.emails) foundEmails.add(e);
+
+  $('script[type="application/json"], script#__NEXT_DATA__').each((_, el) => {
+    const rawJson = $(el).text();
+    if (rawJson && rawJson.includes('@') && rawJson.length < 200000) {
+      collectEmailsFromText(rawJson, foundEmails);
+    }
+  });
+
+  // 2. Standard mailto links (with URL/entity decoding)
+  $('a[href^="mailto:"], a[href*="mailto:"]').each((_, el) => {
     const href = $(el).attr('href') || '';
-    const cleaned = href.replace(/^mailto:/i, '').split('?')[0].trim();
+    const idx = href.toLowerCase().indexOf('mailto:');
+    if (idx === -1) return;
+    let cleaned = href.slice(idx + 7).split('?')[0].trim();
+    try {
+      cleaned = decodeURIComponent(cleaned);
+    } catch {
+      // Keep raw if malformed encoding
+    }
+    cleaned = decodeHtmlEmailEntities(cleaned).trim();
     if (cleaned) foundEmails.add(cleaned);
+  });
+
+  // 3. Common data-email attributes and email meta tags
+  $('[data-email], [data-mail], [data-contact-email]').each((_, el) => {
+    const val =
+      $(el).attr('data-email') ||
+      $(el).attr('data-mail') ||
+      $(el).attr('data-contact-email') ||
+      '';
+    if (val) collectEmailsFromText(val, foundEmails);
+  });
+  $('meta[name*="email"], meta[property*="email"]').each((_, el) => {
+    const val = $(el).attr('content') || '';
+    if (val) collectEmailsFromText(val, foundEmails);
+  });
+
+  // 4. Cloudflare email protection (data-cfemail)
+  $('[data-cfemail]').each((_, el) => {
+    const encoded = $(el).attr('data-cfemail');
+    if (encoded) {
+      const decoded = decodeCfEmail(encoded);
+      if (decoded) foundEmails.add(decoded);
+    }
+  });
+  $('a[href*="/cdn-cgi/l/email-protection#"]').each((_, el) => {
+    const href = $(el).attr('href') || '';
+    const hash = href.split('#')[1];
+    if (hash) {
+      const decoded = decodeCfEmail(hash);
+      if (decoded) foundEmails.add(decoded);
+    }
   });
 
   // Check for contact forms
@@ -229,12 +475,13 @@ function extractPageSignals(html: string, pageUrl: string, baseHostname: string)
         htmlStr.includes('email') ||
         htmlStr.includes('mensaje') ||
         htmlStr.includes('message') ||
+        htmlStr.includes('messaggio') ||
         htmlStr.includes('wpcf7')
       );
     }).length > 0;
 
-  // Discover internal links relevant to About / Contact / Advertise / Legal
-  const discoveredUrls = new Set<string>();
+  // Discover and rank internal links relevant to Advertise / Write for Us / Contact / Legal / About
+  const discoveredScores = new Map<string, number>();
   $('a[href]').each((_, el) => {
     const href = $(el).attr('href');
     if (!href) return;
@@ -247,36 +494,83 @@ function extractPageSignals(html: string, pageUrl: string, baseHostname: string)
 
       const pathLower = resolved.pathname.toLowerCase();
       const linkText = $(el).text().toLowerCase();
-      if (
-        TARGET_LINK_KEYWORDS.some(
-          (kw) => pathLower.includes(kw) || linkText.includes(kw.replace(/-/g, ' '))
-        )
-      ) {
+      let bestWeight = 0;
+      for (const rule of PRIORITY_LINK_RULES) {
+        if (
+          pathLower.includes(rule.keyword) ||
+          linkText.includes(rule.keyword.replace(/-/g, ' '))
+        ) {
+          if (rule.weight > bestWeight) bestWeight = rule.weight;
+        }
+      }
+      if (bestWeight > 0) {
         resolved.hash = '';
-        discoveredUrls.add(resolved.toString());
+        resolved.search = '';
+        const key = resolved.toString();
+        const prev = discoveredScores.get(key) || 0;
+        if (bestWeight > prev) discoveredScores.set(key, bestWeight);
       }
     } catch {
       // Ignore invalid links
     }
   });
 
-  // Clean non-content tags before extracting readable text
+  const discoveredUrls = Array.from(discoveredScores.entries())
+    .sort((a, b) => b[1] - a[1])
+    .map(([u]) => u);
+
+  // Extract headings before cleanup
+  const headings = $('h1, h2')
+    .map((_, el) => $(el).text().replace(/\s+/g, ' ').trim())
+    .get()
+    .filter(Boolean)
+    .slice(0, 10)
+    .join(' | ');
+
+  // Clean non-content tags and extract BOTH inline text (handles <span>info</span>@<span>site.com</span>)
+  // and space-separated block text (prevents adjacent divs from gluing onto emails)
   $('script, style, noscript, svg').remove();
-  const footerText = $('footer').text().replace(/\s+/g, ' ').trim().slice(0, 1200);
-  const bodyText = $('body').text().replace(/\s+/g, ' ').trim();
+  const inlineBodyText = $('body').text().replace(/\s+/g, ' ').trim();
+  const footerHtml = $('footer').html() || '';
+  const bodyHtml = $('body').html() || '';
+  const footerText = decodeHtmlEmailEntities(footerHtml.replace(/<[^>]+>/g, ' '))
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 2200);
+  const bodyText = decodeHtmlEmailEntities(bodyHtml.replace(/<[^>]+>/g, ' '))
+    .replace(/\s+/g, ' ')
+    .trim();
 
-  const textEmails = bodyText.match(EMAIL_TEXT_REGEX) || [];
-  for (const e of textEmails) foundEmails.add(e);
+  collectEmailsFromText(inlineBodyText, foundEmails);
+  collectEmailsFromText(bodyText, foundEmails);
 
-  const excerpt = `${bodyText.slice(0, 2600)}${footerText ? `\n[FOOTER]: ${footerText}` : ''}`;
+  // Also detect international phone numbers in footer/body text (only clear country codes)
+  const phoneMatches = (footerText || bodyText).match(/(?:\+|00)(?:34|39|33|44|49|351|31|32|41|43|52|54|57|55|92|91|971)[\s.-]?\d[\d\s.-]{6,12}/g) || [];
+  for (const pm of phoneMatches.slice(0, 3)) {
+    const cleanTel = pm.replace(/^00/, '+').replace(/[\s.-]+/g, '');
+    countrySignals.add(`tel:${cleanTel.slice(0, 16)}`);
+  }
+
+  const bottomText = bodyText.length > 3200 ? bodyText.slice(-1400) : '';
+  const excerptParts = [
+    headings ? `[HEADINGS]: ${headings}` : '',
+    bodyText.slice(0, 3200),
+    bottomText ? `[BOTTOM]: ${bottomText}` : '',
+    footerText ? `[FOOTER]: ${footerText}` : '',
+  ].filter(Boolean);
 
   return {
     title,
     htmlLang,
+    metaDescription,
+    metaKeywords,
+    navCategories,
+    structuredHints: jsonLd.hints,
+    countrySignals: Array.from(countrySignals),
     foundEmails: Array.from(foundEmails),
     hasContactForm,
-    discoveredUrls: Array.from(discoveredUrls),
-    excerpt,
+    discoveredUrls,
+    excerpt: excerptParts.join('\n'),
   };
 }
 
@@ -307,7 +601,7 @@ export async function researchPublisherSite(rawUrl: string): Promise<ResearchedS
       category: 'Unknown',
       contactEmail: 'Not Found',
       secondaryEmails: '',
-      researchStatus: 'Website Inaccessible',
+      researchStatus: 'Failed',
       fitScore: 'Unscored',
       language: 'other',
       remarks: `Invalid URL (${normalized.reason || 'Malformed'})`,
@@ -317,12 +611,23 @@ export async function researchPublisherSite(rawUrl: string): Promise<ResearchedS
   }
 
   let homeRes = await safeFetchPage(normalized.websiteUrl);
-  // If https failed without HTTP status, try http fallback once
-  if (!homeRes.ok && homeRes.status === 0 && normalized.websiteUrl.startsWith('https://')) {
-    const httpUrl = normalized.websiteUrl.replace(/^https:\/\//, 'http://');
-    const fallbackRes = await safeFetchPage(httpUrl);
-    if (fallbackRes.ok) {
-      homeRes = fallbackRes;
+
+  // Try www. / non-www. and http fallback if initial homepage fetch failed
+  if (!homeRes.ok) {
+    const parsedInitial = new URL(normalized.websiteUrl);
+    const altHost = parsedInitial.hostname.startsWith('www.')
+      ? parsedInitial.hostname.replace(/^www\./, '')
+      : `www.${parsedInitial.hostname}`;
+    const altHttps = `https://${altHost}${parsedInitial.pathname === '/' ? '' : parsedInitial.pathname}`;
+    const wwwRes = await safeFetchPage(altHttps);
+    if (wwwRes.ok) {
+      homeRes = wwwRes;
+    } else if (normalized.websiteUrl.startsWith('https://')) {
+      const httpUrl = normalized.websiteUrl.replace(/^https:\/\//, 'http://');
+      const httpRes = await safeFetchPage(httpUrl);
+      if (httpRes.ok) {
+        homeRes = httpRes;
+      }
     }
   }
 
@@ -334,7 +639,7 @@ export async function researchPublisherSite(rawUrl: string): Promise<ResearchedS
       category: 'Unknown',
       contactEmail: 'Not Found',
       secondaryEmails: '',
-      researchStatus: 'Website Inaccessible',
+      researchStatus: 'Failed',
       fitScore: 'Unscored',
       language: 'other',
       remarks: `Site unreachable: ${homeRes.error || `HTTP ${homeRes.status}`}`,
@@ -370,21 +675,23 @@ export async function researchPublisherSite(rawUrl: string): Promise<ResearchedS
       sourcePath: new URL(homeRes.finalUrl).pathname || '/',
     }));
 
+  const allStructuredHints = new Set<string>(homeSignals.structuredHints);
+  const allCountrySignals = new Set<string>(homeSignals.countrySignals);
   let hasContactForm = homeSignals.hasContactForm;
 
-  // Build up to 6 priority internal pages to inspect
+  // Build up to 10 priority internal pages to inspect
   const candidateSet = new Set<string>(homeSignals.discoveredUrls);
   for (const fallbackPath of FALLBACK_CANDIDATE_PATHS) {
-    if (candidateSet.size >= 10) break;
+    if (candidateSet.size >= 16) break;
     candidateSet.add(`${finalOrigin}${fallbackPath}`);
   }
 
   const candidateUrls = Array.from(candidateSet)
     .filter((u) => u !== homeRes.finalUrl)
-    .slice(0, 6);
+    .slice(0, 10);
 
   const subResults = await Promise.all(
-    candidateUrls.map((url) => safeFetchPage(url, 7000))
+    candidateUrls.map((url) => safeFetchPage(url, 8000))
   );
 
   for (const sub of subResults) {
@@ -392,6 +699,8 @@ export async function researchPublisherSite(rawUrl: string): Promise<ResearchedS
     const subPath = new URL(sub.finalUrl).pathname || '/';
     const signals = extractPageSignals(sub.html, sub.finalUrl, normalized.domainName);
     if (signals.hasContactForm) hasContactForm = true;
+    for (const hint of signals.structuredHints) allStructuredHints.add(hint);
+    for (const cs of signals.countrySignals) allCountrySignals.add(cs);
     for (const email of signals.foundEmails) {
       allEmailsWithSource.push({ email, sourcePath: subPath });
     }
@@ -403,13 +712,29 @@ export async function researchPublisherSite(rawUrl: string): Promise<ResearchedS
     });
   }
 
-  const rankedEmails = rankAndFilterEmails(allEmailsWithSource.map((e) => e.email));
+  const rankedEmails = rankAndFilterEmails(
+    allEmailsWithSource.map((e) => e.email),
+    normalized.domainName
+  );
   const primarySource =
     allEmailsWithSource.find(
       (e) => e.email.toLowerCase() === rankedEmails.primaryEmail.toLowerCase()
     )?.sourcePath || '';
 
-  // Run grounded Gemini analysis on the actual scraped excerpts
+  const analysisInput = {
+    domainName: normalized.domainName,
+    websiteUrl: homeRes.finalUrl,
+    htmlLang: homeSignals.htmlLang,
+    metaDescription: homeSignals.metaDescription,
+    metaKeywords: homeSignals.metaKeywords,
+    navCategories: homeSignals.navCategories,
+    structuredHints: Array.from(allStructuredHints),
+    countrySignals: Array.from(allCountrySignals),
+    fetchedPages,
+    emailsFound: allEmailsWithSource.slice(0, 20),
+    hasContactForm,
+  };
+
   let country = 'Unknown';
   let category = 'Unknown';
   let fitScore: FitScore = 'Medium-Fit';
@@ -421,22 +746,19 @@ export async function researchPublisherSite(rawUrl: string): Promise<ResearchedS
   let aiRemarks = '';
 
   try {
-    const analysis = await analyzeSiteContentWithGemini({
-      domainName: normalized.domainName,
-      websiteUrl: homeRes.finalUrl,
-      htmlLang: homeSignals.htmlLang,
-      fetchedPages,
-      emailsFound: allEmailsWithSource.slice(0, 12),
-      hasContactForm,
-    });
-    country = analysis.country;
+    const analysis = await analyzeSiteContentWithGemini(analysisInput);
+    country = normalizeCountryName(analysis.country);
     category = analysis.category;
     fitScore = analysis.fitScore;
     language = analysis.language;
     aiRemarks = analysis.remarks;
-  } catch (err) {
-    const errMsg = err instanceof Error ? err.message : 'AI analysis unavailable';
-    aiRemarks = `Scraped ${fetchedPages.length} page(s); analysis note: ${errMsg}.`;
+  } catch {
+    const fallback = deterministicFallbackAnalysis(analysisInput);
+    country = normalizeCountryName(fallback.country);
+    category = fallback.category;
+    fitScore = fallback.fitScore;
+    language = fallback.language;
+    aiRemarks = fallback.remarks;
   }
 
   const remarksParts: string[] = [];
