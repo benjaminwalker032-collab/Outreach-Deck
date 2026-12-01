@@ -1,0 +1,6 @@
+{
+  "name": "OutreachDesk — Guest Post & Link-Insertion Manager",
+  "description": "End-to-end guest-post and link-insertion outreach workspace with Google Sheets sync, live site research, supervised Gmail sending, reply tracking, and Asia/Karachi reporting.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
