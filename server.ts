@@ -2,8 +2,16 @@ import 'dotenv/config';
 import express from 'express';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { researchPublisherSite } from './server/researcher.ts';
-import { classifyEmailReplyWithGemini } from './server/gemini.ts';
+import {
+  detectSiteCategoriesWithAiOverview,
+  researchPublisherSite,
+} from './server/researcher.ts';
+import {
+  classifyEmailReplyWithGemini,
+  GeminiRateLimitError,
+  GeminiServiceBusyError,
+} from './server/gemini.ts';
+import { normalizeWebsiteUrl } from './src/shared/urlUtils.ts';
 import { formatPKTDateTime } from './src/shared/timezone.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -36,7 +44,51 @@ app.post('/api/research/site', async (req, res) => {
     const result = await researchPublisherSite(url);
     res.json(result);
   } catch (err) {
+    if (err instanceof GeminiRateLimitError) {
+      res.status(429).json({ error: err.message, code: err.code });
+      return;
+    }
+    if (err instanceof GeminiServiceBusyError) {
+      res.status(503).json({ error: err.message, code: err.code });
+      return;
+    }
     const message = err instanceof Error ? err.message : 'Research request failed';
+    res.status(500).json({ error: message });
+  }
+});
+
+app.post('/api/research/ai-overview-categories', async (req, res) => {
+  try {
+    const url = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+    if (!url || url.length > 500) {
+      res.status(400).json({ error: 'A valid website URL (max 500 chars) is required.' });
+      return;
+    }
+    const normalized = normalizeWebsiteUrl(url);
+    if (!normalized.valid) {
+      res.status(400).json({ error: `Invalid website URL: ${normalized.reason || 'malformed URL'}` });
+      return;
+    }
+
+    const existingCategories = Array.isArray(req.body?.existingCategories)
+      ? req.body.existingCategories
+          .filter((item: unknown): item is string => typeof item === 'string')
+          .slice(0, 30)
+      : [];
+
+    const result = await detectSiteCategoriesWithAiOverview(url, existingCategories);
+    res.json(result);
+  } catch (err) {
+    if (err instanceof GeminiRateLimitError) {
+      res.status(429).json({ error: err.message, code: err.code });
+      return;
+    }
+    if (err instanceof GeminiServiceBusyError) {
+      res.status(503).json({ error: err.message, code: err.code });
+      return;
+    }
+    const message =
+      err instanceof Error ? err.message : 'Google AI Overview category detection failed';
     res.status(500).json({ error: message });
   }
 });

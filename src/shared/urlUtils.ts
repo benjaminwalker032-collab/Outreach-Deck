@@ -44,7 +44,7 @@ export function normalizeWebsiteUrl(rawInput: string): {
     }
 
     const domainName = hostname.replace(/^www\./, '');
-    const normalizedUrl = `${parsed.protocol}//${hostname}${parsed.pathname === '/' ? '' : parsed.pathname.replace(/\/+$/, '')}`;
+    const normalizedUrl = `${parsed.protocol}//${hostname}`;
 
     return {
       valid: true,
@@ -54,6 +54,18 @@ export function normalizeWebsiteUrl(rawInput: string): {
   } catch {
     return { valid: false, websiteUrl: '', domainName: '', reason: 'Malformed URL' };
   }
+}
+
+export function extractRootDomain(rawInput: string, fallbackDomain = ''): string {
+  const cleaned = (rawInput || '')
+    .trim()
+    .replace(/^[`"'*[\s]+|[`"'*\].,;:\s]+$/g, '');
+  if (!cleaned) return fallbackDomain;
+  const norm = normalizeWebsiteUrl(cleaned);
+  if (norm.valid && norm.domainName) {
+    return norm.domainName;
+  }
+  return fallbackDomain;
 }
 
 const EMAIL_SYNTAX_REGEX = /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$/;

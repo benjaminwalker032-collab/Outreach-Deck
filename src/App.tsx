@@ -21,6 +21,7 @@ import {
 import {
   appendActivityLogToSheet,
   appendOriginalDataRows,
+  deleteSitesFromSpreadsheet,
   ensureFinalResultsTab,
   readMasterRows,
   syncMasterRowsToSheet,
@@ -46,6 +47,7 @@ import {
   getDailyStatsPKT,
   mergeEmailHistory,
   personalizeTemplate,
+  type ImportedSiteInput,
 } from './services/outreachUtils.ts';
 import { addDaysPKT, formatPKTDateTime } from './shared/timezone.ts';
 import {
@@ -59,6 +61,14 @@ import {
   parseNegotiationAmount,
 } from './shared/negotiationUtils.ts';
 import { normalizeCountryName } from './shared/countryUtils.ts';
+import {
+  formatCategoriesString,
+  getSiteCategories,
+  isIncompleteResearch,
+  isResearchCompleted,
+  mergeCategories,
+  parseCategories,
+} from './shared/researchCategories.ts';
 import { isValidOutreachEmail } from './shared/urlUtils.ts';
 import type {
   ActivityLogEntry,
@@ -93,6 +103,11 @@ type NavTab =
 
 const STORAGE_KEY = 'outreachdesk_workspace_v1';
 
+interface PendingSheetDeletion {
+  domainName: string;
+  websiteUrl: string;
+}
+
 interface PersistedWorkspace {
   sites: WebsiteRow[];
   originalRows: OriginalDataRow[];
@@ -101,6 +116,7 @@ interface PersistedWorkspace {
   activityLog: ActivityLogEntry[];
   settings: OutreachSettings;
   sheetConfig: SheetConfig;
+  pendingSheetDeletions?: PendingSheetDeletion[];
   hasCompletedInitialResearch?: boolean;
 }
 
@@ -137,14 +153,40 @@ function loadInitialWorkspace(): PersistedWorkspace {
           : {}),
       };
 
+      const isArchived = (s: WebsiteRow) =>
+        s.negotiationStage === 'Spreadsheet Archived' ||
+        Boolean(s.spreadsheetVerifiedAtPKT);
+
+      const rawRestoredSites = (parsed.sites || []).map((s) => {
+        const cats = getSiteCategories(s);
+        return {
+          ...s,
+          categories: cats,
+          category: formatCategoriesString(cats),
+          ...(s.researchStatus === 'In Progress'
+            ? { researchStatus: 'Pending' as const }
+            : {}),
+        };
+      });
+      const activeCount = rawRestoredSites.filter((s) => !isArchived(s)).length;
+      let activeSeq = 1;
+      let archivedSeq = activeCount + 1;
+      const restoredSites = rawRestoredSites.map((s) => ({
+        ...s,
+        no: isArchived(s) ? archivedSeq++ : activeSeq++,
+      }));
+
       return {
-        sites: parsed.sites || [],
+        sites: restoredSites,
         originalRows: parsed.originalRows || [],
         drafts: parsed.drafts || [],
         replies: parsed.replies || [],
         activityLog: parsed.activityLog || [],
         settings: mergedSettings,
         sheetConfig: { ...DEFAULT_SHEET_CONFIG, ...(parsed.sheetConfig || {}) },
+        pendingSheetDeletions: Array.isArray(parsed.pendingSheetDeletions)
+          ? parsed.pendingSheetDeletions
+          : [],
         hasCompletedInitialResearch: Boolean(parsed.hasCompletedInitialResearch),
       };
     }
@@ -159,6 +201,7 @@ function loadInitialWorkspace(): PersistedWorkspace {
     activityLog: [],
     settings: DEFAULT_SETTINGS,
     sheetConfig: DEFAULT_SHEET_CONFIG,
+    pendingSheetDeletions: [],
     hasCompletedInitialResearch: false,
   };
 }
@@ -180,6 +223,9 @@ export default function App() {
   );
   const [settings, setSettings] = useState<OutreachSettings>(initial.settings);
   const [sheetConfig, setSheetConfig] = useState<SheetConfig>(initial.sheetConfig);
+  const [pendingSheetDeletions, setPendingSheetDeletions] = useState<
+    PendingSheetDeletion[]
+  >(initial.pendingSheetDeletions || []);
 
   // Google Workspace Auth state (access token strictly in memory)
   const [authUser, setAuthUser] = useState<User | null>(null);
@@ -228,6 +274,9 @@ export default function App() {
   settingsRef.current = settings;
   const sheetConfigRef = useRef(sheetConfig);
   sheetConfigRef.current = sheetConfig;
+  const pendingSheetDeletionsRef = useRef(pendingSheetDeletions);
+  pendingSheetDeletionsRef.current = pendingSheetDeletions;
+  const flushingDeletionsRef = useRef(false);
 
   const [nowPKTLabel, setNowPKTLabel] = useState(() => formatPKTDateTime(new Date()));
 
@@ -265,13 +314,24 @@ export default function App() {
         activityLog: activityLog.slice(0, 300),
         settings,
         sheetConfig,
+        pendingSheetDeletions,
         hasCompletedInitialResearch,
       };
       localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
     } catch {
       // Ignore storage quota issues
     }
-  }, [sites, originalRows, drafts, replies, activityLog, settings, sheetConfig, hasCompletedInitialResearch]);
+  }, [
+    sites,
+    originalRows,
+    drafts,
+    replies,
+    activityLog,
+    settings,
+    sheetConfig,
+    pendingSheetDeletions,
+    hasCompletedInitialResearch,
+  ]);
 
   // Initialize Firebase Auth listener
   useEffect(() => {
@@ -362,6 +422,7 @@ export default function App() {
         } catch {
           // Non-blocking tab check
         }
+        await flushPendingSheetDeletions(res.accessToken, sheetConfig);
       }
     } catch (err) {
       showToast(
@@ -387,24 +448,26 @@ export default function App() {
     workingTab: string,
     sourceTab: string
   ) => {
-    setSheetConfig((prev) => ({
-      ...prev,
+    const nextCfg: SheetConfig = {
+      ...sheetConfigRef.current,
       spreadsheetId: meta.spreadsheetId,
       spreadsheetTitle: meta.title,
       workingTabName: workingTab,
       sourceTabName: sourceTab,
-    }));
+    };
+    setSheetConfig(nextCfg);
 
     if (accessToken) {
       try {
         await ensureFinalResultsTab(
           accessToken,
           meta.spreadsheetId,
-          sheetConfig.finalResultsTabName || 'Final Results'
+          nextCfg.finalResultsTabName || 'Final Results'
         );
       } catch {
         // Non-blocking tab check
       }
+      await flushPendingSheetDeletions(accessToken, nextCfg);
       try {
         const existingMaster = await readMasterRows(
           accessToken,
@@ -425,11 +488,19 @@ export default function App() {
     showToast(`Connected Google Sheet "${meta.title}".`);
   };
 
-  const handleImportUrls = async (rawUrls: string[], sourceLabel: string) => {
-    const { newSites, originalRows: newOrig, duplicatesCount, invalidCount } =
-      deduplicateAndBuildRows(rawUrls, sites, originalRows.length, sourceLabel);
+  const handleImportUrls = async (
+    rawUrls: Array<string | ImportedSiteInput>,
+    sourceLabel: string
+  ) => {
+    const {
+      newSites,
+      updatedExistingSites,
+      originalRows: newOrig,
+      duplicatesCount,
+      invalidCount,
+    } = deduplicateAndBuildRows(rawUrls, sites, originalRows.length, sourceLabel);
 
-    const updatedSites = [...sites, ...newSites];
+    const updatedSites = [...updatedExistingSites, ...newSites];
     const updatedOrig = [...originalRows, ...newOrig];
     setSites(updatedSites);
     setOriginalRows(updatedOrig);
@@ -467,11 +538,74 @@ export default function App() {
     );
   };
 
+  const queuePendingSheetDeletion = (item: PendingSheetDeletion) => {
+    const key = (item.domainName || item.websiteUrl).trim().toLowerCase();
+    if (!key) return;
+    setPendingSheetDeletions((prev) => {
+      if (
+        prev.some(
+          (p) => (p.domainName || p.websiteUrl).trim().toLowerCase() === key
+        )
+      ) {
+        return prev;
+      }
+      return [...prev, item];
+    });
+  };
+
+  const flushPendingSheetDeletions = async (
+    tokenOverride?: string | null,
+    cfgOverride?: SheetConfig | null
+  ): Promise<{ deletedCount: number; tabsUpdated: string[] } | null> => {
+    if (flushingDeletionsRef.current) return null;
+    const token = tokenOverride || accessTokenRef.current;
+    const cfg = cfgOverride || sheetConfigRef.current;
+    const pending = pendingSheetDeletionsRef.current;
+    if (!token || !cfg.spreadsheetId || pending.length === 0) return null;
+    flushingDeletionsRef.current = true;
+    try {
+      const res = await deleteSitesFromSpreadsheet(
+        token,
+        cfg.spreadsheetId,
+        cfg,
+        pending
+      );
+      pendingSheetDeletionsRef.current = [];
+      setPendingSheetDeletions([]);
+      setSheetConfig((prev) => ({
+        ...prev,
+        lastSyncedPKT: formatPKTDateTime(new Date()),
+      }));
+      return res;
+    } catch {
+      return null;
+    } finally {
+      flushingDeletionsRef.current = false;
+    }
+  };
+
+  useEffect(() => {
+    if (
+      accessToken &&
+      sheetConfig.spreadsheetId &&
+      pendingSheetDeletions.length > 0
+    ) {
+      void flushPendingSheetDeletions(accessToken, sheetConfig).then((res) => {
+        if (res && res.deletedCount > 0) {
+          showToast(
+            `Synced ${res.deletedCount} queued deletion(s) with Google Sheet.`
+          );
+        }
+      });
+    }
+  }, [accessToken, sheetConfig.spreadsheetId, pendingSheetDeletions.length]);
+
   const syncSitesIfConnected = async (updatedSites: WebsiteRow[]) => {
     const token = accessTokenRef.current;
     const cfg = sheetConfigRef.current;
     if (!token || !cfg.spreadsheetId) return;
     try {
+      await flushPendingSheetDeletions(token, cfg);
       const syncedAt = await syncMasterRowsToSheet(
         token,
         cfg.spreadsheetId,
@@ -503,6 +637,7 @@ export default function App() {
         setConfirmState((s) => ({ ...s, open: false }));
         setSyncingSheet(true);
         try {
+          await flushPendingSheetDeletions(accessToken, sheetConfig);
           const syncedAt = await syncMasterRowsToSheet(
             accessToken,
             sheetConfig.spreadsheetId,
@@ -552,6 +687,7 @@ export default function App() {
         setConfirmState((s) => ({ ...s, open: false }));
         setSavingFinalResults(true);
         try {
+          await flushPendingSheetDeletions(accessToken, sheetConfig);
           const res = await upsertFinalResultsToSheet(
             accessToken,
             sheetConfig.spreadsheetId,
@@ -605,6 +741,7 @@ export default function App() {
         setDrafts([]);
         setReplies([]);
         setActivityLog([]);
+        setPendingSheetDeletions([]);
         setSheetConfig((prev) => ({ ...prev, lastSyncedPKT: '' }));
         setSettings((prev) => ({
           ...prev,
@@ -621,6 +758,7 @@ export default function App() {
 
   const researchOneSite = async (
     site: WebsiteRow,
+    allSites: WebsiteRow[],
     tokenForServer?: string | null
   ): Promise<WebsiteRow> => {
     const headers: Record<string, string> = {
@@ -630,15 +768,40 @@ export default function App() {
       headers.Authorization = `Bearer ${tokenForServer}`;
     }
 
-    const res = await fetch('/api/research/site', {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ url: site.websiteUrl }),
-    });
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 65000);
+    let res: Response;
+    try {
+      res = await fetch('/api/research/site', {
+        method: 'POST',
+        headers,
+        signal: controller.signal,
+        body: JSON.stringify({ url: site.websiteUrl }),
+      });
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') {
+        const timeoutErr = new Error(
+          `Research timed out for ${site.domainName}. Click Again Research to retry.`
+        ) as Error & { status?: number };
+        timeoutErr.status = 504;
+        throw timeoutErr;
+      }
+      throw err;
+    } finally {
+      clearTimeout(timeoutId);
+    }
 
     if (!res.ok) {
-      const errData = (await res.json().catch(() => ({}))) as { error?: string };
-      throw new Error(errData.error || `Research failed (${res.status})`);
+      const errData = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        code?: string;
+      };
+      const error = new Error(
+        errData.error || `Research failed (${res.status})`
+      ) as Error & { status?: number; code?: string };
+      error.status = res.status;
+      error.code = errData.code;
+      throw error;
     }
 
     const data = (await res.json()) as {
@@ -646,56 +809,291 @@ export default function App() {
       domainName: string;
       country: string;
       category: string;
-      contactEmail: string;
-      secondaryEmails: string;
+      categories?: string[];
+      contactEmail?: string;
+      secondaryEmails?: string;
       researchStatus: WebsiteRow['researchStatus'];
-      fitScore: WebsiteRow['fitScore'];
-      language: WebsiteRow['language'];
+      remarks: string;
+      researchedAtPKT: string;
+      aiOverview?: string;
+      categorySource?: WebsiteRow['categorySource'];
+      searchQueries?: string[];
+      groundingSources?: Array<{ title: string; uri: string }>;
+    };
+
+    const candidateDomain = (data.domainName || site.domainName).trim().toLowerCase();
+    const collidesWithOtherRow = allSites.some(
+      (other) =>
+        other.id !== site.id && other.domainName.toLowerCase() === candidateDomain
+    );
+    const resolvedDomain = collidesWithOtherRow
+      ? site.domainName
+      : data.domainName || site.domainName;
+
+    const detectedCategories = parseCategories(
+      data.categories && data.categories.length > 0
+        ? data.categories
+        : data.category,
+      { canonicalOnly: true }
+    );
+    const existingCategories = getSiteCategories(site);
+    // Merge newly detected niches with previously verified categories so verified tags are never wiped
+    const finalCategories =
+      detectedCategories.length > 0
+        ? mergeCategories(existingCategories, detectedCategories, { canonicalOnly: false })
+        : existingCategories;
+
+    const resolvedCountry = normalizeCountryName(data.country);
+    const finalCountry =
+      resolvedCountry !== 'Unknown'
+        ? resolvedCountry
+        : site.country && site.country !== 'Unknown'
+          ? site.country
+          : 'Unknown';
+
+    const mergedEmails = mergeResearchedEmails(
+      site,
+      data.contactEmail,
+      data.secondaryEmails
+    );
+
+    return {
+      ...site,
+      websiteUrl: data.websiteUrl || site.websiteUrl,
+      domainName: resolvedDomain,
+      country: finalCountry,
+      categories: finalCategories,
+      category: formatCategoriesString(finalCategories),
+      contactEmail: mergedEmails.contactEmail,
+      secondaryEmails: mergedEmails.secondaryEmails,
+      emailStatus: mergedEmails.emailStatus,
+      researchStatus: data.researchStatus,
+      remarks: data.remarks,
+      researchedAtPKT: data.researchedAtPKT,
+      aiOverview: data.aiOverview || site.aiOverview,
+      categorySource: data.categorySource || site.categorySource,
+      searchQueries: data.searchQueries || site.searchQueries,
+      groundingSources: data.groundingSources || [],
+    };
+  };
+
+  const mergeResearchedEmails = (
+    site: WebsiteRow,
+    researchedPrimary?: string,
+    researchedSecondary?: string
+  ): {
+    contactEmail: string;
+    secondaryEmails: string;
+    emailStatus: WebsiteRow['emailStatus'];
+  } => {
+    const existingPrimaryValid = isValidOutreachEmail(site.contactEmail).valid;
+    const researchedPrimaryValid = isValidOutreachEmail(researchedPrimary || '').valid;
+
+    const finalContactEmail = existingPrimaryValid
+      ? site.contactEmail
+      : researchedPrimaryValid
+        ? (researchedPrimary || '').trim().toLowerCase()
+        : site.contactEmail || 'Not Found';
+
+    const secondaryPool = [
+      ...(site.secondaryEmails || '').split(/[,;\s]+/),
+      ...(researchedSecondary || '').split(/[,;\s]+/),
+      ...(existingPrimaryValid && researchedPrimaryValid ? [researchedPrimary || ''] : []),
+    ]
+      .map((e) => e.trim().toLowerCase())
+      .filter(
+        (e) =>
+          Boolean(e) &&
+          e !== finalContactEmail.toLowerCase() &&
+          isValidOutreachEmail(e).valid
+      );
+    const finalSecondaryEmails = Array.from(new Set(secondaryPool)).join(', ');
+
+    let nextEmailStatus = site.emailStatus;
+    if (
+      isValidOutreachEmail(finalContactEmail).valid &&
+      (site.emailStatus === 'Skipped — No Email' ||
+        site.emailStatus === 'Skipped — Invalid Email')
+    ) {
+      nextEmailStatus = 'Not Started';
+    }
+
+    return {
+      contactEmail: finalContactEmail,
+      secondaryEmails: finalSecondaryEmails,
+      emailStatus: nextEmailStatus,
+    };
+  };
+
+  const detectCategoriesAiOverviewOneSite = async (
+    site: WebsiteRow,
+    allSites: WebsiteRow[]
+  ): Promise<{ updatedSite: WebsiteRow; newCategories: string[] }> => {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 65000);
+    const existingCategories = getSiteCategories(site);
+    let res: Response;
+    try {
+      res = await fetch('/api/research/ai-overview-categories', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
+        body: JSON.stringify({
+          url: site.websiteUrl,
+          existingCategories,
+        }),
+      });
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') {
+        const timeoutErr = new Error(
+          `Google AI Overview category lookup timed out for ${site.domainName}.`
+        ) as Error & { status?: number };
+        timeoutErr.status = 504;
+        throw timeoutErr;
+      }
+      throw err;
+    } finally {
+      clearTimeout(timeoutId);
+    }
+
+    if (!res.ok) {
+      const errData = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        code?: string;
+      };
+      const error = new Error(
+        errData.error || `AI Overview category lookup failed (${res.status})`
+      ) as Error & { status?: number; code?: string };
+      error.status = res.status;
+      error.code = errData.code;
+      throw error;
+    }
+
+    const data = (await res.json()) as {
+      websiteUrl: string;
+      domainName: string;
+      country: string;
+      category: string;
+      categories?: string[];
+      newCategories?: string[];
+      contactEmail?: string;
+      secondaryEmails?: string;
+      aiOverview?: string;
+      categorySource?: WebsiteRow['categorySource'];
+      searchQueries?: string[];
+      groundingSources?: Array<{ title: string; uri: string }>;
       remarks: string;
       researchedAtPKT: string;
     };
 
-    return {
+    const candidateDomain = (data.domainName || site.domainName).trim().toLowerCase();
+    const collidesWithOtherRow = allSites.some(
+      (other) =>
+        other.id !== site.id && other.domainName.toLowerCase() === candidateDomain
+    );
+    const resolvedDomain = collidesWithOtherRow
+      ? site.domainName
+      : data.domainName || site.domainName;
+
+    const returnedCategories = parseCategories(
+      data.categories && data.categories.length > 0 ? data.categories : data.category,
+      { canonicalOnly: false }
+    );
+    const mergedCategories =
+      returnedCategories.length > 0
+        ? mergeCategories(existingCategories, returnedCategories, { canonicalOnly: false })
+        : existingCategories;
+
+    const existingLower = new Set(existingCategories.map((c) => c.toLowerCase()));
+    const newCategories = mergedCategories.filter(
+      (c) => !existingLower.has(c.toLowerCase())
+    );
+
+    const resolvedCountry = normalizeCountryName(data.country);
+    const finalCountry =
+      site.country && site.country !== 'Unknown'
+        ? site.country
+        : resolvedCountry !== 'Unknown'
+          ? resolvedCountry
+          : 'Unknown';
+
+    const nextResearchStatus =
+      isResearchCompleted(site.researchStatus) ||
+      mergedCategories.length > 0 ||
+      finalCountry !== 'Unknown'
+        ? ('Completed' as const)
+        : site.researchStatus;
+
+    const mergedEmails = mergeResearchedEmails(
+      site,
+      data.contactEmail,
+      data.secondaryEmails
+    );
+
+    const updatedSite: WebsiteRow = {
       ...site,
-      websiteUrl: data.websiteUrl,
-      domainName: data.domainName,
-      country: normalizeCountryName(data.country),
-      category: data.category,
-      contactEmail: data.contactEmail,
-      secondaryEmails: data.secondaryEmails,
-      researchStatus: data.researchStatus,
-      fitScore: data.fitScore,
-      language: data.language,
-      remarks: data.remarks,
-      researchedAtPKT: data.researchedAtPKT,
+      websiteUrl: data.websiteUrl || site.websiteUrl,
+      domainName: resolvedDomain,
+      country: finalCountry,
+      categories: mergedCategories,
+      category: formatCategoriesString(mergedCategories),
+      contactEmail: mergedEmails.contactEmail,
+      secondaryEmails: mergedEmails.secondaryEmails,
+      emailStatus: mergedEmails.emailStatus,
+      researchStatus: nextResearchStatus,
+      remarks: data.remarks || site.remarks,
+      researchedAtPKT: data.researchedAtPKT || site.researchedAtPKT,
+      aiOverview: data.aiOverview || site.aiOverview,
+      categorySource: data.categorySource || site.categorySource,
+      searchQueries:
+        data.searchQueries && data.searchQueries.length > 0
+          ? data.searchQueries
+          : site.searchQueries,
+      groundingSources:
+        data.groundingSources && data.groundingSources.length > 0
+          ? data.groundingSources
+          : site.groundingSources || [],
     };
+
+    return { updatedSite, newCategories };
   };
 
   const handleResearchSingle = async (site: WebsiteRow) => {
     setIsResearching(true);
     setResearchProgress({ current: 1, total: 1, currentDomain: site.domainName });
+
+    const inProgressSites = sitesRef.current.map((s) =>
+      s.id === site.id ? { ...s, researchStatus: 'In Progress' as const } : s
+    );
+    sitesRef.current = inProgressSites;
+    setSites(inProgressSites);
+
     try {
-      const updated = await researchOneSite(site, accessToken);
-      const nextSites = sites.map((s) => (s.id === site.id ? updated : s));
+      const updated = await researchOneSite(site, inProgressSites, accessToken);
+      const nextSites = sitesRef.current.map((s) => (s.id === site.id ? updated : s));
+      sitesRef.current = nextSites;
       setSites(nextSites);
       await syncSitesIfConnected(nextSites);
       await addLog(
         'Research',
         updated.domainName,
-        `Status: ${updated.researchStatus} · Email: ${updated.contactEmail} · Country: ${updated.country}`
+        `Status: ${updated.researchStatus} · Country: ${updated.country} · Category: ${updated.category} · Email: ${updated.contactEmail}`
       );
-      showToast(`Researched ${updated.domainName}: ${updated.researchStatus}`);
+      showToast(
+        `Researched ${updated.domainName}: ${updated.country} · ${updated.category} · Email: ${updated.contactEmail}`
+      );
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Research failed.';
-      const nextSites = sites.map((s) =>
+      const nextSites = sitesRef.current.map((s) =>
         s.id === site.id
           ? {
               ...s,
               researchStatus: 'Failed' as const,
-              remarks: `Research failed: ${msg}`,
+              remarks: msg,
             }
           : s
       );
+      sitesRef.current = nextSites;
       setSites(nextSites);
       await syncSitesIfConnected(nextSites);
       showToast(msg, 'error');
@@ -705,9 +1103,9 @@ export default function App() {
   };
 
   const handleRunResearchAll = async () => {
-    const unresearchedSites = sites.filter((s) => s.researchStatus !== 'Researched');
-    if (unresearchedSites.length === 0) {
-      showToast('All websites have already been successfully researched.');
+    const actionableSites = sites.filter((s) => isIncompleteResearch(s));
+    if (actionableSites.length === 0) {
+      showToast('All websites have already been researched with verified Country and Category.');
       return;
     }
 
@@ -724,7 +1122,7 @@ export default function App() {
       return;
     }
 
-    const queue = unresearchedSites.slice(0, remainingToday);
+    const queue = actionableSites.slice(0, remainingToday);
     const isAgainRun = hasCompletedInitialResearch;
 
     setActiveTab('research');
@@ -738,10 +1136,205 @@ export default function App() {
 
     let workingSites = [...sites];
     let processedCount = 0;
+    let quotaPausedMessage = '';
 
     try {
       for (let i = 0; i < queue.length; i++) {
         if (stopResearchRef.current) break;
+
+        if (i > 0) {
+          await new Promise((resolve) => setTimeout(resolve, 1500));
+          if (stopResearchRef.current) break;
+        }
+
+        const target = queue[i];
+        setResearchProgress({
+          current: i + 1,
+          total: queue.length,
+          currentDomain: target.domainName,
+        });
+
+        workingSites = workingSites.map((s) =>
+          s.id === target.id ? { ...s, researchStatus: 'In Progress' as const } : s
+        );
+        sitesRef.current = workingSites;
+        setSites(workingSites);
+
+        try {
+          const updated = await researchOneSite(target, workingSites, accessToken);
+          workingSites = workingSites.map((s) => (s.id === target.id ? updated : s));
+          sitesRef.current = workingSites;
+          setSites(workingSites);
+          processedCount++;
+          await syncSitesIfConnected(workingSites);
+          await addLog(
+            'Research',
+            updated.domainName,
+            `Status: ${updated.researchStatus} · Country: ${updated.country} · Category: ${updated.category} · Email: ${updated.contactEmail}`
+          );
+        } catch (err) {
+          const typedErr = err as Error & { status?: number; code?: string };
+          const msg = typedErr?.message || 'Research error';
+          const isSearchOnlyBlockedSite =
+            typedErr?.code === 'SEARCH_QUOTA_BLOCKED_SITE';
+          const isTotalRateLimit =
+            !isSearchOnlyBlockedSite &&
+            (typedErr?.status === 429 ||
+              typedErr?.code === 'RESOURCE_EXHAUSTED' ||
+              msg.includes('429') ||
+              msg.toLowerCase().includes('quota'));
+
+          workingSites = workingSites.map((s) =>
+            s.id === target.id
+              ? {
+                  ...s,
+                  researchStatus: isTotalRateLimit
+                    ? ('Pending' as const)
+                    : ('Failed' as const),
+                  remarks: msg,
+                }
+              : s
+          );
+          sitesRef.current = workingSites;
+          setSites(workingSites);
+          await syncSitesIfConnected(workingSites);
+          await addLog(
+            'Research',
+            target.domainName,
+            `Status: ${isTotalRateLimit ? 'Paused (Quota)' : 'Failed'} · ${msg}`
+          );
+
+          if (isTotalRateLimit) {
+            quotaPausedMessage = msg;
+            break;
+          }
+          processedCount++;
+        }
+      }
+    } finally {
+      setHasCompletedInitialResearch(true);
+      setIsResearching(false);
+    }
+
+    if (quotaPausedMessage) {
+      showToast(quotaPausedMessage, 'error');
+      return;
+    }
+
+    const remainingUnresearched = workingSites.filter((s) =>
+      isIncompleteResearch(s)
+    ).length;
+
+    if (remainingUnresearched > 0) {
+      showToast(
+        `${isAgainRun ? 'Again Research' : 'Research All'} finished (${processedCount} processed). ${remainingUnresearched} website(s) still pending, failed, or incomplete — use "Again Research" to retry.`
+      );
+    } else {
+      showToast(
+        `${isAgainRun ? 'Again Research' : 'Research All'} finished! All ${workingSites.length} website(s) are completed.`
+      );
+    }
+  };
+
+  const formatCategorySourceLabel = (
+    source?: WebsiteRow['categorySource']
+  ): string => {
+    if (source === 'google-ai-overview') return 'Google AI Overview';
+    if (source === 'url-context') return 'URL Context';
+    return 'Direct Inspection';
+  };
+
+  const handleDetectAiOverviewCategoriesSingle = async (
+    site: WebsiteRow
+  ): Promise<WebsiteRow | null> => {
+    setIsResearching(true);
+    setResearchProgress({ current: 1, total: 1, currentDomain: site.domainName });
+
+    try {
+      const { updatedSite, newCategories } = await detectCategoriesAiOverviewOneSite(
+        site,
+        sitesRef.current
+      );
+      const nextSites = sitesRef.current.map((s) =>
+        s.id === site.id ? updatedSite : s
+      );
+      sitesRef.current = nextSites;
+      setSites(nextSites);
+      await syncSitesIfConnected(nextSites);
+
+      const sourceLabel = formatCategorySourceLabel(updatedSite.categorySource);
+      await addLog(
+        'Research',
+        updatedSite.domainName,
+        `${sourceLabel} categories: ${updatedSite.category}${
+          newCategories.length > 0 ? ` (+${newCategories.join(', ')})` : ''
+        }`
+      );
+      showToast(
+        newCategories.length > 0
+          ? `${updatedSite.domainName}: added ${newCategories.join(', ')} via ${sourceLabel}.`
+          : `${updatedSite.domainName}: verified categories (${updatedSite.category}) via ${sourceLabel}.`
+      );
+      return updatedSite;
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'AI Overview category detection failed.';
+      showToast(msg, 'error');
+      return null;
+    } finally {
+      setIsResearching(false);
+    }
+  };
+
+  const handleRunAiOverviewCategoriesAll = async () => {
+    if (sites.length === 0) {
+      showToast('Import websites first before detecting categories.', 'error');
+      return;
+    }
+
+    const needingOverview = sites.filter(
+      (s) =>
+        getSiteCategories(s).length === 0 || s.categorySource !== 'google-ai-overview'
+    );
+    const targetList = needingOverview.length > 0 ? needingOverview : sites;
+
+    const daily = getDailyStatsPKT(sites, activityLog);
+    const remainingToday = Math.max(
+      0,
+      settings.dailyResearchLimit - daily.researchedToday
+    );
+    if (remainingToday === 0) {
+      showToast(
+        `Daily research cap (${settings.dailyResearchLimit} sites/PKT day) reached.`,
+        'error'
+      );
+      return;
+    }
+
+    const queue = targetList.slice(0, remainingToday);
+    setActiveTab('research');
+    setIsResearching(true);
+    stopResearchRef.current = false;
+    setResearchProgress({
+      current: 0,
+      total: queue.length,
+      currentDomain: queue[0]?.domainName || '',
+    });
+
+    let workingSites = [...sites];
+    let processedCount = 0;
+    let totalNewCategories = 0;
+    let aiOverviewHits = 0;
+    let quotaPausedMessage = '';
+
+    try {
+      for (let i = 0; i < queue.length; i++) {
+        if (stopResearchRef.current) break;
+        if (i > 0) {
+          await new Promise((resolve) => setTimeout(resolve, 1500));
+          if (stopResearchRef.current) break;
+        }
+
         const target = queue[i];
         setResearchProgress({
           current: i + 1,
@@ -750,58 +1343,192 @@ export default function App() {
         });
 
         try {
-          const updated = await researchOneSite(target, accessToken);
-          workingSites = workingSites.map((s) => (s.id === target.id ? updated : s));
+          const { updatedSite, newCategories } = await detectCategoriesAiOverviewOneSite(
+            target,
+            workingSites
+          );
+          workingSites = workingSites.map((s) =>
+            s.id === target.id ? updatedSite : s
+          );
+          sitesRef.current = workingSites;
           setSites(workingSites);
           processedCount++;
+          totalNewCategories += newCategories.length;
+          if (updatedSite.categorySource === 'google-ai-overview') {
+            aiOverviewHits++;
+          }
+          await syncSitesIfConnected(workingSites);
           await addLog(
             'Research',
-            updated.domainName,
-            `Status: ${updated.researchStatus} · Email: ${updated.contactEmail} · Country: ${updated.country}`
+            updatedSite.domainName,
+            `${formatCategorySourceLabel(updatedSite.categorySource)} categories: ${updatedSite.category}${
+              newCategories.length > 0 ? ` (+${newCategories.join(', ')})` : ''
+            }`
           );
         } catch (err) {
-          const msg = err instanceof Error ? err.message : 'Research error';
-          workingSites = workingSites.map((s) =>
-            s.id === target.id
-              ? {
-                  ...s,
-                  researchStatus: 'Failed',
-                  remarks: `Research failed: ${msg}`,
-                }
-              : s
+          const typedErr = err as Error & { status?: number; code?: string };
+          const msg = typedErr?.message || 'AI Overview category error';
+          const isSearchOnlyBlockedSite =
+            typedErr?.code === 'SEARCH_QUOTA_BLOCKED_SITE';
+          const isTotalRateLimit =
+            !isSearchOnlyBlockedSite &&
+            (typedErr?.status === 429 ||
+              typedErr?.code === 'RESOURCE_EXHAUSTED' ||
+              msg.includes('429') ||
+              msg.toLowerCase().includes('quota'));
+
+          await addLog(
+            'Research',
+            target.domainName,
+            `AI Overview Category Detection ${isTotalRateLimit ? 'Paused (Quota)' : 'Failed'} · ${msg}`
           );
-          setSites(workingSites);
+
+          if (isTotalRateLimit) {
+            quotaPausedMessage = msg;
+            break;
+          }
           processedCount++;
-          await addLog('Research', target.domainName, `Status: Failed · ${msg}`);
         }
       }
-
-      await syncSitesIfConnected(workingSites);
     } finally {
-      setHasCompletedInitialResearch(true);
       setIsResearching(false);
     }
 
-    const remainingUnresearched = workingSites.filter(
-      (s) => s.researchStatus !== 'Researched'
-    ).length;
-
-    if (remainingUnresearched > 0) {
-      showToast(
-        `${isAgainRun ? 'Again Research' : 'Research All'} finished (${processedCount} processed). ${remainingUnresearched} website(s) still unresearched — use "Again Research" to retry.`
-      );
-    } else {
-      showToast(
-        `${isAgainRun ? 'Again Research' : 'Research All'} finished! All ${workingSites.length} website(s) are researched.`
-      );
+    if (quotaPausedMessage) {
+      showToast(quotaPausedMessage, 'error');
+      return;
     }
+
+    showToast(
+      `AI Overview category scan completed (${processedCount} site(s), ${totalNewCategories} new categories added${
+        aiOverviewHits > 0 ? `, ${aiOverviewHits} via Google AI Overview` : ''
+      }).`
+    );
+  };
+
+  const handleRunFindMissingEmailsAll = async () => {
+    const missingEmailSites = sites.filter(
+      (s) => !isValidOutreachEmail(s.contactEmail).valid
+    );
+    if (missingEmailSites.length === 0) {
+      showToast('All websites already have a valid contact email.');
+      return;
+    }
+
+    const daily = getDailyStatsPKT(sites, activityLog);
+    const remainingToday = Math.max(
+      0,
+      settings.dailyResearchLimit - daily.researchedToday
+    );
+    if (remainingToday === 0) {
+      showToast(
+        `Daily research cap (${settings.dailyResearchLimit} sites/PKT day) reached.`,
+        'error'
+      );
+      return;
+    }
+
+    const queue = missingEmailSites.slice(0, remainingToday);
+    setActiveTab('research');
+    setIsResearching(true);
+    stopResearchRef.current = false;
+    setResearchProgress({
+      current: 0,
+      total: queue.length,
+      currentDomain: queue[0]?.domainName || '',
+    });
+
+    let workingSites = [...sites];
+    let processedCount = 0;
+    let foundEmailCount = 0;
+    let quotaPausedMessage = '';
+
+    try {
+      for (let i = 0; i < queue.length; i++) {
+        if (stopResearchRef.current) break;
+        if (i > 0) {
+          await new Promise((resolve) => setTimeout(resolve, 1500));
+          if (stopResearchRef.current) break;
+        }
+
+        const target = queue[i];
+        setResearchProgress({
+          current: i + 1,
+          total: queue.length,
+          currentDomain: target.domainName,
+        });
+
+        try {
+          const updated = await researchOneSite(target, workingSites, accessToken);
+          workingSites = workingSites.map((s) => (s.id === target.id ? updated : s));
+          sitesRef.current = workingSites;
+          setSites(workingSites);
+          processedCount++;
+          if (isValidOutreachEmail(updated.contactEmail).valid) {
+            foundEmailCount++;
+          }
+          await syncSitesIfConnected(workingSites);
+          await addLog(
+            'Research',
+            updated.domainName,
+            `Email lookup: ${updated.contactEmail}${
+              updated.secondaryEmails ? ` (+ ${updated.secondaryEmails})` : ''
+            }`
+          );
+        } catch (err) {
+          const typedErr = err as Error & { status?: number; code?: string };
+          const msg = typedErr?.message || 'Email lookup error';
+          const isSearchOnlyBlockedSite =
+            typedErr?.code === 'SEARCH_QUOTA_BLOCKED_SITE';
+          const isTotalRateLimit =
+            !isSearchOnlyBlockedSite &&
+            (typedErr?.status === 429 ||
+              typedErr?.code === 'RESOURCE_EXHAUSTED' ||
+              msg.includes('429') ||
+              msg.toLowerCase().includes('quota'));
+
+          await addLog(
+            'Research',
+            target.domainName,
+            `Contact Email Lookup ${isTotalRateLimit ? 'Paused (Quota)' : 'Failed'} · ${msg}`
+          );
+
+          if (isTotalRateLimit) {
+            quotaPausedMessage = msg;
+            break;
+          }
+          processedCount++;
+        }
+      }
+    } finally {
+      setIsResearching(false);
+    }
+
+    if (quotaPausedMessage) {
+      showToast(quotaPausedMessage, 'error');
+      return;
+    }
+
+    showToast(
+      `Contact email search finished (${processedCount} checked, ${foundEmailCount} email(s) found).`
+    );
   };
 
   const handleUpdateSite = async (siteId: string, patch: Partial<WebsiteRow>) => {
-    const normalizedPatch =
+    const normalizedPatch: Partial<WebsiteRow> =
       patch.country !== undefined
         ? { ...patch, country: normalizeCountryName(patch.country) }
-        : patch;
+        : { ...patch };
+
+    if (patch.categories !== undefined || patch.category !== undefined) {
+      const nextCats = parseCategories(
+        patch.categories !== undefined ? patch.categories : patch.category,
+        { canonicalOnly: false }
+      );
+      normalizedPatch.categories = nextCats;
+      normalizedPatch.category = formatCategoriesString(nextCats);
+    }
+
     const nextSites = sites.map((s) => {
       if (s.id !== siteId) return s;
       const updated = { ...s, ...normalizedPatch };
@@ -817,7 +1544,7 @@ export default function App() {
           updated.emailStatus = 'Not Started';
         }
         if (updated.researchStatus === 'Needs Manual Research') {
-          updated.researchStatus = 'Researched';
+          updated.researchStatus = 'Completed';
         }
       }
       if (patch.quotedPrice !== undefined) {
@@ -850,36 +1577,134 @@ export default function App() {
     showToast('Updated website record.');
   };
 
-  const handleManualResolve = async (
-    siteId: string,
-    email: string,
-    country: string,
-    category: string
-  ) => {
-    const validEmail = isValidOutreachEmail(email).valid;
-    const normalizedCountry = normalizeCountryName(country);
-    const nextSites = sites.map((s) =>
-      s.id === siteId
-        ? {
-            ...s,
-            contactEmail: email,
-            country: normalizedCountry,
-            category,
-            researchStatus: validEmail ? ('Researched' as const) : ('Needs Manual Research' as const),
-            emailStatus:
-              validEmail &&
-              (s.emailStatus === 'Skipped — No Email' ||
-                s.emailStatus === 'Skipped — Invalid Email' ||
-                s.emailStatus === 'Failed')
-                ? ('Not Started' as const)
-                : s.emailStatus,
-            remarks: `${s.remarks ? `${s.remarks} · ` : ''}Manually verified on ${formatPKTDateTime(new Date())}`,
-          }
-        : s
+  const handleDeleteSite = (site: WebsiteRow) => {
+    const linkedDraftCount = drafts.filter((d) => d.siteId === site.id).length;
+    const linkedReplyCount = replies.filter((r) => r.siteId === site.id).length;
+    const cfg = sheetConfigRef.current;
+    const hasSheetConfigured = Boolean(cfg.spreadsheetId);
+    const hasActiveToken = Boolean(accessTokenRef.current);
+    const sheetTitle =
+      cfg.spreadsheetTitle || cfg.workingTabName || 'Google Sheet';
+
+    const details = [
+      `Domain: ${site.domainName}`,
+      `URL: ${site.websiteUrl}`,
+      `Email Status: ${site.emailStatus}`,
+    ];
+    if (linkedDraftCount > 0 || linkedReplyCount > 0) {
+      details.push(
+        `${linkedDraftCount} linked draft(s) and ${linkedReplyCount} linked reply record(s) for this site will also be removed`
+      );
+    }
+    if (hasSheetConfigured && hasActiveToken) {
+      details.push(
+        `Corresponding row(s) for ${site.domainName} in "${sheetTitle}" will also be deleted automatically`
+      );
+    } else if (hasSheetConfigured && !hasActiveToken) {
+      details.push(
+        `Connected sheet "${sheetTitle}" will sync deletion automatically once you sign in with Google`
+      );
+    }
+    details.push(
+      'All other website records and unrelated spreadsheet data remain untouched'
     );
-    setSites(nextSites);
-    await syncSitesIfConnected(nextSites);
-    showToast('Saved manual research update.');
+
+    setConfirmState({
+      open: true,
+      title: `Delete ${site.domainName}?`,
+      description: hasSheetConfigured
+        ? `Are you sure you want to remove "${site.domainName}" from the Websites Table and the connected spreadsheet ("${sheetTitle}")? Unrelated website records and other spreadsheet data will not be affected.`
+        : `Are you sure you want to remove "${site.domainName}" from the Websites Table? Other website records will not be affected.`,
+      details,
+      confirmLabel: 'Delete Website',
+      tone: 'danger',
+      onConfirm: async () => {
+        setConfirmState((s) => ({ ...s, open: false }));
+        setSites((prev) => {
+          const remaining = prev.filter((s) => s.id !== site.id);
+          const isArchived = (row: WebsiteRow) =>
+            row.negotiationStage === 'Spreadsheet Archived' ||
+            Boolean(row.spreadsheetVerifiedAtPKT);
+          const activeCount = remaining.filter((row) => !isArchived(row)).length;
+          let activeSeq = 1;
+          let archivedSeq = activeCount + 1;
+          return remaining.map((row) => ({
+            ...row,
+            no: isArchived(row) ? archivedSeq++ : activeSeq++,
+          }));
+        });
+        setDrafts((prev) => prev.filter((d) => d.siteId !== site.id));
+        setReplies((prev) => prev.filter((r) => r.siteId !== site.id));
+
+        const token = accessTokenRef.current;
+        const latestCfg = sheetConfigRef.current;
+        const deletionTarget: PendingSheetDeletion = {
+          domainName: site.domainName,
+          websiteUrl: site.websiteUrl,
+        };
+
+        if (latestCfg.spreadsheetId) {
+          if (token) {
+            const batch = [...pendingSheetDeletionsRef.current, deletionTarget];
+            try {
+              const sheetRes = await deleteSitesFromSpreadsheet(
+                token,
+                latestCfg.spreadsheetId,
+                latestCfg,
+                batch
+              );
+              setPendingSheetDeletions([]);
+              setSheetConfig((prev) => ({
+                ...prev,
+                lastSyncedPKT: formatPKTDateTime(new Date()),
+              }));
+              const sheetSummary =
+                sheetRes.deletedCount > 0
+                  ? `Removed ${site.domainName} from Websites Table and deleted ${sheetRes.deletedCount} matching row(s) from ${sheetRes.tabsUpdated.join(', ')}.`
+                  : `Removed ${site.domainName} from Websites Table (no matching row found in spreadsheet).`;
+              void addLog('Site Deleted', site.domainName, sheetSummary);
+              showToast(
+                sheetRes.deletedCount > 0
+                  ? `Deleted ${site.domainName} from Websites Table and Google Sheet.`
+                  : `Deleted ${site.domainName} from Websites Table.`
+              );
+            } catch (err) {
+              queuePendingSheetDeletion(deletionTarget);
+              const errMsg =
+                err instanceof Error ? err.message : 'Google Sheet sync error';
+              void addLog(
+                'Site Deleted',
+                site.domainName,
+                `Removed ${site.domainName} from Websites Table; spreadsheet sync queued (${errMsg}).`
+              );
+              showToast(
+                `Deleted ${site.domainName} from Websites Table. Spreadsheet removal queued — ${errMsg}`,
+                'error'
+              );
+            }
+          } else {
+            queuePendingSheetDeletion(deletionTarget);
+            void addLog(
+              'Site Deleted',
+              site.domainName,
+              `Removed ${site.domainName} from Websites Table; spreadsheet deletion queued until Google Workspace reconnects.`
+            );
+            showToast(
+              `Deleted ${site.domainName} from Websites Table. Click "Sign in with Google" to sync deletion to your connected spreadsheet.`,
+              'error'
+            );
+          }
+          return;
+        }
+
+        void addLog(
+          'Site Deleted',
+          site.domainName,
+          `Removed ${site.domainName} individually from Websites Table.`
+        );
+        showToast(`Deleted ${site.domainName} from Websites Table.`);
+      },
+    });
   };
 
   const handleLoadGmailDraft = async () => {
@@ -907,7 +1732,9 @@ export default function App() {
       return;
     }
 
-    const researchedCount = sites.filter((s) => s.researchStatus === 'Researched').length;
+    const researchedCount = sites.filter((s) =>
+      isResearchCompleted(s.researchStatus)
+    ).length;
     if (researchedCount === 0) {
       showToast(
         'No researched websites ready yet. Run Research All first in the Research Queue.',
@@ -945,7 +1772,7 @@ export default function App() {
 
     for (let idx = 0; idx < nextSites.length; idx++) {
       const site = nextSites[idx];
-      if (site.researchStatus !== 'Researched') continue;
+      if (!isResearchCompleted(site.researchStatus)) continue;
       if (site.emailStatus !== 'Not Started' && site.emailStatus !== 'Failed') continue;
       if (site.optedOut) continue;
 
@@ -993,7 +1820,8 @@ export default function App() {
         domainName: site.domainName,
         toEmail: email,
         country: site.country,
-        category: site.category,
+        category: formatCategoriesString(getSiteCategories(site)),
+        categories: getSiteCategories(site),
         language: lang,
         subject: personalizeTemplate(rawSubject, site, settings, senderEmail),
         body: personalizeTemplate(rawBody, site, settings, senderEmail),
@@ -3889,10 +4717,13 @@ export default function App() {
               activityLog={activityLog}
               syncingSheet={syncingSheet}
               savingFinalResults={savingFinalResults}
+              isResearching={isResearching}
               onOpenImport={() => setImportOpen(true)}
               onSyncToSheet={handleManualSyncToSheet}
               onSaveFinalResults={handleSaveFinalResultsToSheet}
               onUpdateSite={handleUpdateSite}
+              onDeleteSite={handleDeleteSite}
+              onDetectAiOverviewCategoriesSingle={handleDetectAiOverviewCategoriesSingle}
               onClearAll={handleClearWorkspace}
             />
           )}
@@ -3906,11 +4737,14 @@ export default function App() {
               researchProgress={researchProgress}
               researchedToday={daily.researchedToday}
               onResearchAll={handleRunResearchAll}
+              onAiOverviewCategoriesAll={handleRunAiOverviewCategoriesAll}
+              onFindMissingEmailsAll={handleRunFindMissingEmailsAll}
               onStopBatch={() => {
                 stopResearchRef.current = true;
               }}
               onResearchSingle={handleResearchSingle}
-              onManualResolve={handleManualResolve}
+              onDetectAiOverviewCategoriesSingle={handleDetectAiOverviewCategoriesSingle}
+              onUpdateSite={handleUpdateSite}
             />
           )}
 

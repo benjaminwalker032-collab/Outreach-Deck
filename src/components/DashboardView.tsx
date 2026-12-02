@@ -8,6 +8,7 @@ import {
   ShieldAlert,
 } from 'lucide-react';
 import { computeFinalReport, getDailyStatsPKT } from '../services/outreachUtils.ts';
+import { isIncompleteResearch } from '../shared/researchCategories.ts';
 import type {
   ActivityLogEntry,
   OriginalDataRow,
@@ -51,7 +52,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const daily = getDailyStatsPKT(sites, activityLog);
   const report = computeFinalReport(sites, originalRows);
   const pendingApprovals = drafts.filter((d) => d.approvalStatus === 'Pending Approval').length;
-  const unresearchedCount = sites.filter((s) => s.researchStatus !== 'Researched').length;
+  const unresearchedCount = sites.filter((s) => isIncompleteResearch(s)).length;
 
   return (
     <div className="space-y-6">

@@ -9,6 +9,15 @@ import {
   formatPKTDateTime,
   getPKTToday,
 } from '../shared/timezone.ts';
+import {
+  formatCategoriesString,
+  getPrimaryCategory,
+  getSiteCategories,
+  isResearchCompleted,
+  mergeCategories,
+  parseCategories,
+} from '../shared/researchCategories.ts';
+import { normalizeCountryName } from '../shared/countryUtils.ts';
 import type {
   ActivityLogEntry,
   EmailHistoryEntry,
@@ -82,8 +91,9 @@ export function personalizeTemplate(
   settings: OutreachSettings,
   senderEmail: string
 ): string {
+  const primaryCat = getPrimaryCategory(site);
   const cleanCategory =
-    site.category && site.category !== 'Unknown' ? site.category : 'editorial';
+    primaryCat && primaryCat !== 'Unknown' ? primaryCat : 'editorial';
   return template
     .replace(/\{\{domain\}\}/gi, site.domainName)
     .replace(/\[Domain Name\]/gi, site.domainName)
@@ -226,26 +236,55 @@ export function buildFollowUpDraftText(
   };
 }
 
+export interface ImportedSiteInput {
+  url: string;
+  country?: string;
+  categories?: string[];
+  da?: number | null;
+  monthlyTraffic?: number | null;
+}
+
+function parseOptionalMetric(raw: unknown): number | null {
+  if (raw === undefined || raw === null) return null;
+  const str = String(raw).trim();
+  if (!str) return null;
+  const cleaned = str.replace(/,/g, '').replace(/\s+/g, '');
+  const kMatch = cleaned.match(/^(\d+(?:\.\d+)?)k$/i);
+  if (kMatch) return Math.round(Number(kMatch[1]) * 1000);
+  const mMatch = cleaned.match(/^(\d+(?:\.\d+)?)m$/i);
+  if (mMatch) return Math.round(Number(mMatch[1]) * 1000000);
+  const num = Number(cleaned.replace(/[^\d.]/g, ''));
+  return Number.isFinite(num) && num >= 0 ? num : null;
+}
+
 export function deduplicateAndBuildRows(
-  rawUrls: string[],
+  rawInputs: Array<string | ImportedSiteInput>,
   existingSites: WebsiteRow[],
   existingOriginalCount: number,
   sourceLabel: string
 ): {
   newSites: WebsiteRow[];
+  updatedExistingSites: WebsiteRow[];
   originalRows: OriginalDataRow[];
   duplicatesCount: number;
   invalidCount: number;
 } {
   const nowPKT = formatPKTDateTime(new Date());
-  const seenDomains = new Set(existingSites.map((s) => s.domainName.toLowerCase()));
+  const existingMap = new Map<string, WebsiteRow>(
+    existingSites.map((s) => [s.domainName.toLowerCase(), s])
+  );
+  const updatedExistingMap = new Map<string, WebsiteRow>();
+  const newSitesByDomain = new Map<string, WebsiteRow>();
   const newSites: WebsiteRow[] = [];
   const originalRows: OriginalDataRow[] = [];
   let duplicatesCount = 0;
   let invalidCount = 0;
 
-  for (let i = 0; i < rawUrls.length; i++) {
-    const raw = (rawUrls[i] || '').trim();
+  for (let i = 0; i < rawInputs.length; i++) {
+    const entry = rawInputs[i];
+    const item: ImportedSiteInput =
+      typeof entry === 'string' ? { url: entry } : entry;
+    const raw = (item.url || '').trim();
     if (!raw) continue;
 
     const norm = normalizeWebsiteUrl(raw);
@@ -266,8 +305,37 @@ export function deduplicateAndBuildRows(
     }
 
     const domainKey = norm.domainName.toLowerCase();
-    if (seenDomains.has(domainKey)) {
+    const importedCats = parseCategories(item.categories, { canonicalOnly: false });
+    const importedCountry = item.country ? normalizeCountryName(item.country) : '';
+
+    const existingMatch = updatedExistingMap.get(domainKey) || existingMap.get(domainKey);
+    if (existingMatch) {
       duplicatesCount++;
+      // Merge newly imported categories/metadata into the single existing website record without creating duplicates
+      if (
+        importedCats.length > 0 ||
+        (importedCountry && importedCountry !== 'Unknown' && existingMatch.country === 'Unknown') ||
+        (item.da !== undefined && item.da !== null && (existingMatch.da === undefined || existingMatch.da === null)) ||
+        (item.monthlyTraffic !== undefined &&
+          item.monthlyTraffic !== null &&
+          (existingMatch.monthlyTraffic === undefined || existingMatch.monthlyTraffic === null))
+      ) {
+        const mergedCats = mergeCategories(getSiteCategories(existingMatch), importedCats, {
+          canonicalOnly: false,
+        });
+        updatedExistingMap.set(domainKey, {
+          ...existingMatch,
+          categories: mergedCats,
+          category: formatCategoriesString(mergedCats),
+          country:
+            existingMatch.country && existingMatch.country !== 'Unknown'
+              ? existingMatch.country
+              : importedCountry || 'Unknown',
+          da: existingMatch.da ?? item.da ?? null,
+          monthlyTraffic: existingMatch.monthlyTraffic ?? item.monthlyTraffic ?? null,
+        });
+      }
+
       originalRows.push({
         rowNumber: rowNum,
         rawInput: raw,
@@ -280,7 +348,42 @@ export function deduplicateAndBuildRows(
       continue;
     }
 
-    seenDomains.add(domainKey);
+    const newMatch = newSitesByDomain.get(domainKey);
+    if (newMatch) {
+      duplicatesCount++;
+      if (importedCats.length > 0) {
+        const mergedCats = mergeCategories(getSiteCategories(newMatch), importedCats, {
+          canonicalOnly: false,
+        });
+        newMatch.categories = mergedCats;
+        newMatch.category = formatCategoriesString(mergedCats);
+      }
+      if (
+        importedCountry &&
+        importedCountry !== 'Unknown' &&
+        (!newMatch.country || newMatch.country === 'Unknown')
+      ) {
+        newMatch.country = importedCountry;
+      }
+      if (newMatch.da === undefined || newMatch.da === null) {
+        newMatch.da = item.da ?? null;
+      }
+      if (newMatch.monthlyTraffic === undefined || newMatch.monthlyTraffic === null) {
+        newMatch.monthlyTraffic = item.monthlyTraffic ?? null;
+      }
+
+      originalRows.push({
+        rowNumber: rowNum,
+        rawInput: raw,
+        normalizedUrl: norm.websiteUrl,
+        domainName: norm.domainName,
+        duplicateStatus: `Duplicate (of ${norm.domainName})`,
+        importedAtPKT: nowPKT,
+        source: sourceLabel,
+      });
+      continue;
+    }
+
     originalRows.push({
       rowNumber: rowNum,
       rawInput: raw,
@@ -291,13 +394,16 @@ export function deduplicateAndBuildRows(
       source: sourceLabel,
     });
 
-    newSites.push({
+    const newSite: WebsiteRow = {
       id: `site-${domainKey}-${Date.now()}-${i}`,
       no: existingSites.length + newSites.length + 1,
       websiteUrl: norm.websiteUrl,
       domainName: norm.domainName,
-      country: 'Unknown',
-      category: 'Unknown',
+      country: importedCountry || 'Unknown',
+      category: formatCategoriesString(importedCats),
+      categories: importedCats,
+      da: item.da ?? null,
+      monthlyTraffic: item.monthlyTraffic ?? null,
       contactEmail: '',
       secondaryEmails: '',
       researchStatus: 'Pending',
@@ -323,13 +429,19 @@ export function deduplicateAndBuildRows(
       followUpCount: 0,
       lastReplyDate: '',
       optedOut: false,
-    });
+    };
+    newSitesByDomain.set(domainKey, newSite);
+    newSites.push(newSite);
   }
 
-  return { newSites, originalRows, duplicatesCount, invalidCount };
+  const updatedExistingSites = existingSites.map(
+    (s) => updatedExistingMap.get(s.domainName.toLowerCase()) || s
+  );
+
+  return { newSites, updatedExistingSites, originalRows, duplicatesCount, invalidCount };
 }
 
-export async function parseUploadedSpreadsheet(file: File): Promise<string[]> {
+export async function parseUploadedSpreadsheet(file: File): Promise<ImportedSiteInput[]> {
   const buffer = await file.arrayBuffer();
   const workbook = XLSX.read(buffer, { type: 'array' });
   const firstSheetName = workbook.SheetNames[0];
@@ -337,29 +449,62 @@ export async function parseUploadedSpreadsheet(file: File): Promise<string[]> {
 
   const worksheet = workbook.Sheets[firstSheetName];
   const rows = XLSX.utils.sheet_to_json<unknown[]>(worksheet, { header: 1 });
-  const urls: string[] = [];
+  if (rows.length === 0) return [];
 
-  for (let i = 0; i < rows.length; i++) {
-    const firstCell = String(rows[i]?.[0] ?? '').trim();
+  const headerCells = (rows[0] || []).map((c) => String(c ?? '').trim().toLowerCase());
+  const findCol = (names: string[]): number =>
+    headerCells.findIndex((h) => names.includes(h));
+
+  const urlHeaderIdx = findCol([
+    'url',
+    'website',
+    'website url',
+    'domain',
+    'domain name',
+    'site',
+    'sitio web',
+    'original input',
+  ]);
+  const hasHeader = urlHeaderIdx !== -1 || headerCells.some((h) => ['category', 'categories', 'country', 'da'].includes(h));
+  const urlCol = urlHeaderIdx !== -1 ? urlHeaderIdx : 0;
+  const catCol = findCol(['categories', 'category', 'niche', 'niches']);
+  const countryCol = findCol(['country', 'country name']);
+  const daCol = findCol(['da', 'domain authority']);
+  const trafficCol = findCol(['monthly traffic', 'traffic', 'organic traffic']);
+
+  const parsed: ImportedSiteInput[] = [];
+  const startRow = hasHeader ? 1 : 0;
+
+  for (let i = startRow; i < rows.length; i++) {
+    const row = rows[i] || [];
+    const firstCell = String(row[urlCol] ?? '').trim();
     if (!firstCell) continue;
-    if (
-      i === 0 &&
-      ['url', 'website', 'website url', 'domain', 'site', 'sitio web'].includes(
-        firstCell.toLowerCase()
-      )
-    ) {
-      continue;
-    }
-    urls.push(firstCell);
+
+    const categories =
+      catCol !== -1
+        ? parseCategories(String(row[catCol] ?? ''), { canonicalOnly: false })
+        : undefined;
+    const countryRaw = countryCol !== -1 ? String(row[countryCol] ?? '').trim() : '';
+    const da = daCol !== -1 ? parseOptionalMetric(row[daCol]) : undefined;
+    const monthlyTraffic =
+      trafficCol !== -1 ? parseOptionalMetric(row[trafficCol]) : undefined;
+
+    parsed.push({
+      url: firstCell,
+      ...(countryRaw ? { country: normalizeCountryName(countryRaw) } : {}),
+      ...(categories && categories.length > 0 ? { categories } : {}),
+      ...(da !== undefined ? { da } : {}),
+      ...(monthlyTraffic !== undefined ? { monthlyTraffic } : {}),
+    });
   }
-  return urls;
+  return parsed;
 }
 
 export function computeFinalReport(
   sites: WebsiteRow[],
   originalRows: OriginalDataRow[]
 ): FinalReportData {
-  const researched = sites.filter((s) => s.researchStatus === 'Researched').length;
+  const researched = sites.filter((s) => isResearchCompleted(s.researchStatus)).length;
   const failedResearch = sites.filter((s) => s.researchStatus === 'Failed').length;
   const inaccessible = sites.filter(
     (s) => s.researchStatus === 'Website Inaccessible'
@@ -367,7 +512,9 @@ export function computeFinalReport(
   const manualNeeded = sites.filter(
     (s) => s.researchStatus === 'Needs Manual Research'
   ).length;
-  const pendingResearch = sites.filter((s) => s.researchStatus === 'Pending').length;
+  const pendingResearch = sites.filter(
+    (s) => s.researchStatus === 'Pending' || s.researchStatus === 'In Progress'
+  ).length;
   const accessible = sites.length - inaccessible - failedResearch - pendingResearch;
 
   const confirmedCountries = new Set<string>();
@@ -382,9 +529,12 @@ export function computeFinalReport(
       countriesIdentifiedCount++;
       confirmedCountries.add(s.country);
     }
-    if (s.category && s.category !== 'Unknown') {
+    const siteCats = getSiteCategories(s);
+    if (siteCats.length > 0) {
       categoriesIdentifiedCount++;
-      confirmedCategories.add(s.category);
+      for (const cat of siteCats) {
+        confirmedCategories.add(cat);
+      }
     }
     if (
       s.contactEmail &&
@@ -510,38 +660,42 @@ export function exportOutreachExcel(
 ): void {
   const wb = XLSX.utils.book_new();
 
-  const masterRows = sites.map((s, idx) => ({
-    'No.': idx + 1,
-    'Website URL': s.websiteUrl,
-    'Domain Name': s.domainName,
-    Country: s.country,
-    Category: s.category,
-    'Contact Email': s.contactEmail,
-    'Secondary Emails': s.secondaryEmails,
-    'Research Status': s.researchStatus,
-    'Fit Score': s.fitScore,
-    Language: s.language,
-    'Email Sent Date (PKT)': s.emailSentDate,
-    'Email Status': s.emailStatus,
-    Remarks: s.remarks,
-    'Reply Status': s.replyStatus,
-    'Quoted Price': s.quotedPrice,
-    'Stage 1 Offer (20%)': s.negotiationOffer || '',
-    'Stage 2 Offer (35%)': s.negotiationStage2Offer || '',
-    'Stage 3 Quoted Rate': s.negotiationStage3Rate || '',
-    'Publisher Counteroffer': s.publisherCounteroffer || '',
-    'Negotiation Stage': s.negotiationStage || 'None',
-    'Negotiation Response': s.negotiationResponse || '',
-    'Negotiation Status': s.negotiationOutcome || 'In Progress',
-    'Final Price': s.finalPrice || '',
-    'Payment Method': s.paymentMethod || '',
-    'Backlink Terms': s.backlinkTerms || '',
-    'Deal Confirmed Date': s.dealConfirmedAtPKT || '',
-    'Terms Offered': s.termsOffered,
-    'Next Follow-Up Date (PKT)': s.nextFollowUpDate,
-    'Follow-Up Count': s.followUpCount,
-    'Sender Account': s.senderAccount,
-  }));
+  const masterRows = sites.map((s, idx) => {
+    const categoriesStr = formatCategoriesString(getSiteCategories(s));
+    return {
+      'No.': idx + 1,
+      'Website URL': s.websiteUrl,
+      'Domain Name': s.domainName,
+      Country: s.country,
+      Category: categoriesStr,
+      DA: s.da ?? '',
+      'Monthly Traffic': s.monthlyTraffic ?? '',
+      'Contact Email': s.contactEmail,
+      'Secondary Emails': s.secondaryEmails,
+      'Research Status': s.researchStatus,
+      Language: s.language,
+      'Email Sent Date (PKT)': s.emailSentDate,
+      'Email Status': s.emailStatus,
+      Remarks: s.remarks,
+      'Reply Status': s.replyStatus,
+      'Quoted Price': s.quotedPrice,
+      'Stage 1 Offer (20%)': s.negotiationOffer || '',
+      'Stage 2 Offer (35%)': s.negotiationStage2Offer || '',
+      'Stage 3 Quoted Rate': s.negotiationStage3Rate || '',
+      'Publisher Counteroffer': s.publisherCounteroffer || '',
+      'Negotiation Stage': s.negotiationStage || 'None',
+      'Negotiation Response': s.negotiationResponse || '',
+      'Negotiation Status': s.negotiationOutcome || 'In Progress',
+      'Final Price': s.finalPrice || '',
+      'Payment Method': s.paymentMethod || '',
+      'Backlink Terms': s.backlinkTerms || '',
+      'Deal Confirmed Date': s.dealConfirmedAtPKT || '',
+      'Terms Offered': s.termsOffered,
+      'Next Follow-Up Date (PKT)': s.nextFollowUpDate,
+      'Follow-Up Count': s.followUpCount,
+      'Sender Account': s.senderAccount,
+    };
+  });
   XLSX.utils.book_append_sheet(
     wb,
     XLSX.utils.json_to_sheet(masterRows),
@@ -554,7 +708,7 @@ export function exportOutreachExcel(
     Country: s.country || 'Unknown',
     'Quoted Price': s.quotedPrice || '',
     'Final Price': s.finalPrice || '',
-    Category: s.category || 'Unknown',
+    Category: formatCategoriesString(getSiteCategories(s)),
   }));
   XLSX.utils.book_append_sheet(
     wb,
@@ -630,7 +784,9 @@ export function exportOutreachCsv(sites: WebsiteRow[]): void {
     'Website URL': s.websiteUrl,
     'Domain Name': s.domainName,
     Country: s.country,
-    Category: s.category,
+    Category: formatCategoriesString(getSiteCategories(s)),
+    DA: s.da ?? '',
+    'Monthly Traffic': s.monthlyTraffic ?? '',
     'Contact Email': s.contactEmail,
     'Research Status': s.researchStatus,
     'Email Sent Date': s.emailSentDate,

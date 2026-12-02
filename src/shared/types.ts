@@ -1,5 +1,7 @@
 export type ResearchStatus =
   | 'Pending'
+  | 'In Progress'
+  | 'Completed'
   | 'Researched'
   | 'Failed'
   | 'Website Inaccessible'
@@ -104,6 +106,9 @@ export interface WebsiteRow {
   domainName: string;
   country: string;
   category: string;
+  categories?: string[];
+  da?: number | null;
+  monthlyTraffic?: number | null;
   contactEmail: string;
   secondaryEmails: string;
   researchStatus: ResearchStatus;
@@ -151,6 +156,10 @@ export interface WebsiteRow {
   lastReplyDate: string;
   optedOut: boolean;
   researchedAtPKT?: string;
+  aiOverview?: string;
+  categorySource?: 'google-ai-overview' | 'url-context' | 'page-inspection';
+  searchQueries?: string[];
+  groundingSources?: Array<{ title: string; uri: string }>;
 }
 
 export interface OriginalDataRow {
@@ -170,6 +179,7 @@ export interface OutreachDraft {
   toEmail: string;
   country: string;
   category: string;
+  categories?: string[];
   language: SiteLanguage;
   subject: string;
   body: string;
@@ -208,7 +218,8 @@ export interface ActivityLogEntry {
     | 'Mode Changed'
     | 'Report Written'
     | 'Final Results Saved'
-    | 'Compliance Pause';
+    | 'Compliance Pause'
+    | 'Site Deleted';
   domainName: string;
   actor: string;
   details: string;
@@ -329,7 +340,6 @@ export const SHEET_MASTER_HEADERS = [
   'Quoted Price',
   'Terms Offered',
   'Next Follow-Up Date',
-  'Fit Score',
   'Secondary Emails',
   'Language',
   'Gmail Thread ID',

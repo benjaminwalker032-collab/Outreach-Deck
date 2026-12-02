@@ -1,6 +1,21 @@
 import React, { useMemo, useState } from 'react';
-import { Check, Play, RefreshCw, Search, Square, X } from 'lucide-react';
+import { ExternalLink, Mail, Play, RefreshCw, Search, Sparkles, Square, X } from 'lucide-react';
+import {
+  formatCategoriesString,
+  getSiteCategories,
+  isIncompleteResearch,
+  isResearchCompleted,
+  mergeCategories,
+  siteMatchesCategoryFilter,
+  siteMatchesSearchQuery,
+} from '../shared/researchCategories.ts';
+import { isValidOutreachEmail } from '../shared/urlUtils.ts';
 import type { OutreachSettings, WebsiteRow } from '../shared/types.ts';
+import {
+  CategoryTagEditor,
+  CategoryTags,
+  MultiCategoryFilter,
+} from './CategoryControls.tsx';
 
 interface ResearchQueueViewProps {
   sites: WebsiteRow[];
@@ -10,9 +25,14 @@ interface ResearchQueueViewProps {
   researchProgress: { current: number; total: number; currentDomain: string };
   researchedToday: number;
   onResearchAll: () => void;
+  onAiOverviewCategoriesAll: () => void;
+  onFindMissingEmailsAll: () => void;
   onStopBatch: () => void;
   onResearchSingle: (site: WebsiteRow) => void;
-  onManualResolve: (siteId: string, email: string, country: string, category: string) => void;
+  onDetectAiOverviewCategoriesSingle: (
+    site: WebsiteRow
+  ) => Promise<WebsiteRow | null> | void;
+  onUpdateSite: (siteId: string, patch: Partial<WebsiteRow>) => void;
 }
 
 export const ResearchQueueView: React.FC<ResearchQueueViewProps> = ({
@@ -23,57 +43,99 @@ export const ResearchQueueView: React.FC<ResearchQueueViewProps> = ({
   researchProgress,
   researchedToday,
   onResearchAll,
+  onAiOverviewCategoriesAll,
+  onFindMissingEmailsAll,
   onStopBatch,
   onResearchSingle,
-  onManualResolve,
+  onDetectAiOverviewCategoriesSingle,
+  onUpdateSite,
 }) => {
-  const [subTab, setSubTab] = useState<'pending' | 'failed' | 'manual' | 'inaccessible' | 'completed'>(
-    'pending'
-  );
+  const [subTab, setSubTab] = useState<
+    'all' | 'pending' | 'in_progress' | 'completed' | 'incomplete' | 'failed'
+  >('all');
   const [searchQuery, setSearchQuery] = useState('');
-  const [fitFilter, setFitFilter] = useState('ALL');
-  const [manualEdits, setManualEdits] = useState<
-    Record<string, { email: string; country: string; category: string }>
-  >({});
+  const [selectedCategories, setSelectedCategories] = useState<string[]>([]);
+  const [categoryMatchMode, setCategoryMatchMode] = useState<'any' | 'all'>('any');
+  const [countryFilter, setCountryFilter] = useState('ALL');
+  const [editingCategoriesSite, setEditingCategoriesSite] = useState<WebsiteRow | null>(null);
+  const [draftCategories, setDraftCategories] = useState<string[]>([]);
+  const [detectingModalCategories, setDetectingModalCategories] = useState(false);
 
   const pendingSites = sites.filter((s) => s.researchStatus === 'Pending');
-  const failedSites = sites.filter((s) => s.researchStatus === 'Failed');
-  const manualSites = sites.filter((s) => s.researchStatus === 'Needs Manual Research');
-  const inaccessibleSites = sites.filter(
-    (s) => s.researchStatus === 'Website Inaccessible'
+  const inProgressSites = sites.filter((s) => s.researchStatus === 'In Progress');
+  const failedSites = sites.filter(
+    (s) =>
+      s.researchStatus === 'Failed' ||
+      s.researchStatus === 'Website Inaccessible' ||
+      s.researchStatus === 'Needs Manual Research'
   );
-  const completedSites = sites.filter((s) => s.researchStatus === 'Researched');
-  const unresearchedSites = sites.filter((s) => s.researchStatus !== 'Researched');
+  const completedSites = sites.filter(
+    (s) => isResearchCompleted(s.researchStatus) && !isIncompleteResearch(s)
+  );
+  const incompleteSites = sites.filter(
+    (s) => isResearchCompleted(s.researchStatus) && isIncompleteResearch(s)
+  );
+  const actionableSites = sites.filter((s) => isIncompleteResearch(s));
+  const aiOverviewPendingCount = sites.filter(
+    (s) => getSiteCategories(s).length === 0 || s.categorySource !== 'google-ai-overview'
+  ).length;
+  const missingEmailCount = sites.filter(
+    (s) => !isValidOutreachEmail(s.contactEmail).valid
+  ).length;
+
+  const uniqueCountries = useMemo(() => {
+    const set = new Set<string>();
+    for (const s of sites) {
+      if (s.country) set.add(s.country);
+    }
+    return Array.from(set).sort();
+  }, [sites]);
 
   const baseList =
     subTab === 'pending'
       ? pendingSites
-      : subTab === 'failed'
-        ? failedSites
-        : subTab === 'manual'
-          ? manualSites
-          : subTab === 'inaccessible'
-            ? inaccessibleSites
-            : completedSites;
+      : subTab === 'in_progress'
+        ? inProgressSites
+        : subTab === 'completed'
+          ? completedSites
+          : subTab === 'incomplete'
+            ? incompleteSites
+            : subTab === 'failed'
+              ? failedSites
+              : sites;
 
   const activeList = useMemo(() => {
-    const terms = searchQuery
-      .trim()
-      .toLowerCase()
-      .split(/\s+/)
-      .filter(Boolean);
     return baseList.filter((s) => {
-      if (fitFilter !== 'ALL' && s.fitScore !== fitFilter) return false;
-      if (terms.length === 0) return true;
-      const hay = `${s.domainName} ${s.websiteUrl} ${s.country} ${s.category} ${s.contactEmail} ${s.secondaryEmails} ${s.remarks} ${s.fitScore}`.toLowerCase();
-      return terms.every((t) => hay.includes(t));
+      if (countryFilter !== 'ALL' && s.country !== countryFilter) return false;
+      if (!siteMatchesCategoryFilter(s, selectedCategories, categoryMatchMode)) {
+        return false;
+      }
+      if (!siteMatchesSearchQuery(s, searchQuery)) return false;
+      return true;
     });
-  }, [baseList, searchQuery, fitFilter]);
+  }, [baseList, searchQuery, selectedCategories, categoryMatchMode, countryFilter]);
 
   const eligibleToResearch = Math.min(
-    unresearchedSites.length,
+    actionableSites.length,
     Math.max(0, settings.dailyResearchLimit - researchedToday)
   );
+
+  const getStatusDisplay = (site: WebsiteRow) => {
+    if (site.researchStatus === 'In Progress') {
+      return { label: 'In Progress', cls: 'text-blue-700' };
+    }
+    if (
+      site.researchStatus === 'Failed' ||
+      site.researchStatus === 'Website Inaccessible' ||
+      site.researchStatus === 'Needs Manual Research'
+    ) {
+      return { label: 'Failed', cls: 'text-rose-700' };
+    }
+    if (isResearchCompleted(site.researchStatus)) {
+      return { label: 'Completed', cls: 'text-emerald-700' };
+    }
+    return { label: 'Pending', cls: 'text-slate-600' };
+  };
 
   return (
     <div className="space-y-6">
@@ -81,10 +143,10 @@ export const ResearchQueueView: React.FC<ResearchQueueViewProps> = ({
       <div className="flex flex-wrap items-center justify-between gap-4 rounded-lg border border-slate-200 bg-white p-5">
         <div>
           <h2 className="text-base font-semibold text-slate-900">
-            Live Website Research Queue
+            Gemini Website Research Queue
           </h2>
           <p className="mt-0.5 text-xs text-slate-500">
-            Inspects homepage, About, Contact, Advertise, Write for Us, and Legal pages. Today (PKT):{' '}
+            Researches official Domain Name, Country Name, Categories, and Contact Email using website inspection and Google Gemini Search Grounding. Today (PKT):{' '}
             <span className="font-mono-tabular font-medium text-slate-800">
               {researchedToday}/{settings.dailyResearchLimit}
             </span>
@@ -94,16 +156,16 @@ export const ResearchQueueView: React.FC<ResearchQueueViewProps> = ({
                 <span className="font-mono-tabular font-medium text-emerald-700">
                   {completedSites.length}/{sites.length}
                 </span>
-                {' '}· Unresearched:{' '}
+                {' '}· Needs Research / Again:{' '}
                 <span className="font-mono-tabular font-medium text-amber-700">
-                  {unresearchedSites.length}
+                  {actionableSites.length}
                 </span>
               </>
             )}
           </p>
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-2.5">
           {isResearching ? (
             <button
               type="button"
@@ -114,25 +176,51 @@ export const ResearchQueueView: React.FC<ResearchQueueViewProps> = ({
               Stop Research
             </button>
           ) : (
-            <button
-              type="button"
-              onClick={onResearchAll}
-              disabled={sites.length === 0}
-              className="inline-flex items-center gap-2 rounded-md bg-blue-700 px-4 py-2 text-sm font-medium text-white hover:bg-blue-800 disabled:opacity-50 whitespace-nowrap"
-            >
-              {hasCompletedInitialResearch ? (
-                <RefreshCw className="h-4 w-4" />
-              ) : (
-                <Play className="h-4 w-4" />
+            <>
+              {missingEmailCount > 0 && (
+                <button
+                  type="button"
+                  onClick={onFindMissingEmailsAll}
+                  disabled={sites.length === 0}
+                  title="Search and add contact emails for websites missing an email address"
+                  className="inline-flex items-center gap-2 rounded-md border border-emerald-200 bg-emerald-50 px-3.5 py-2 text-sm font-medium text-emerald-800 hover:bg-emerald-100 disabled:opacity-50 whitespace-nowrap"
+                >
+                  <Mail className="h-4 w-4" />
+                  Find Emails ({missingEmailCount})
+                </button>
               )}
-              {hasCompletedInitialResearch
-                ? eligibleToResearch > 0
-                  ? `Again Research (${eligibleToResearch})`
-                  : 'Again Research'
-                : eligibleToResearch > 0
-                  ? `Research All (${eligibleToResearch})`
-                  : 'Research All'}
-            </button>
+              <button
+                type="button"
+                onClick={onAiOverviewCategoriesAll}
+                disabled={sites.length === 0}
+                title="Detect and merge website categories via Google AI Overview Search Grounding"
+                className="inline-flex items-center gap-2 rounded-md border border-blue-200 bg-blue-50 px-3.5 py-2 text-sm font-medium text-blue-800 hover:bg-blue-100 disabled:opacity-50 whitespace-nowrap"
+              >
+                <Sparkles className="h-4 w-4" />
+                {aiOverviewPendingCount > 0
+                  ? `AI Overview Categories (${aiOverviewPendingCount})`
+                  : 'AI Overview Categories'}
+              </button>
+              <button
+                type="button"
+                onClick={onResearchAll}
+                disabled={sites.length === 0}
+                className="inline-flex items-center gap-2 rounded-md bg-blue-700 px-4 py-2 text-sm font-medium text-white hover:bg-blue-800 disabled:opacity-50 whitespace-nowrap"
+              >
+                {hasCompletedInitialResearch ? (
+                  <RefreshCw className="h-4 w-4" />
+                ) : (
+                  <Play className="h-4 w-4" />
+                )}
+                {hasCompletedInitialResearch
+                  ? eligibleToResearch > 0
+                    ? `Again Research (${eligibleToResearch})`
+                    : 'Again Research'
+                  : eligibleToResearch > 0
+                    ? `Research All (${eligibleToResearch})`
+                    : 'Research All'}
+              </button>
+            </>
           )}
         </div>
       </div>
@@ -140,7 +228,7 @@ export const ResearchQueueView: React.FC<ResearchQueueViewProps> = ({
       {isResearching && (
         <div className="rounded-lg border border-blue-200 bg-blue-50 px-5 py-4">
           <div className="flex items-center justify-between text-xs font-medium text-blue-900">
-            <span>Researching {researchProgress.currentDomain}...</span>
+            <span>Researching {researchProgress.currentDomain} via Gemini Search Grounding...</span>
             <span className="font-mono-tabular">
               {researchProgress.current} / {researchProgress.total}
             </span>
@@ -165,6 +253,17 @@ export const ResearchQueueView: React.FC<ResearchQueueViewProps> = ({
         <div className="flex flex-wrap gap-1">
           <button
             type="button"
+            onClick={() => setSubTab('all')}
+            className={`rounded-md px-3.5 py-2 text-xs font-medium transition-colors whitespace-nowrap ${
+              subTab === 'all'
+                ? 'bg-slate-900 text-white'
+                : 'text-slate-600 hover:bg-slate-100'
+            }`}
+          >
+            All ({sites.length})
+          </button>
+          <button
+            type="button"
             onClick={() => setSubTab('pending')}
             className={`rounded-md px-3.5 py-2 text-xs font-medium transition-colors whitespace-nowrap ${
               subTab === 'pending'
@@ -173,6 +272,39 @@ export const ResearchQueueView: React.FC<ResearchQueueViewProps> = ({
             }`}
           >
             Pending ({pendingSites.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setSubTab('in_progress')}
+            className={`rounded-md px-3.5 py-2 text-xs font-medium transition-colors whitespace-nowrap ${
+              subTab === 'in_progress'
+                ? 'bg-slate-900 text-white'
+                : 'text-slate-600 hover:bg-slate-100'
+            }`}
+          >
+            In Progress ({inProgressSites.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setSubTab('completed')}
+            className={`rounded-md px-3.5 py-2 text-xs font-medium transition-colors whitespace-nowrap ${
+              subTab === 'completed'
+                ? 'bg-slate-900 text-white'
+                : 'text-slate-600 hover:bg-slate-100'
+            }`}
+          >
+            Completed ({completedSites.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setSubTab('incomplete')}
+            className={`rounded-md px-3.5 py-2 text-xs font-medium transition-colors whitespace-nowrap ${
+              subTab === 'incomplete'
+                ? 'bg-slate-900 text-white'
+                : 'text-slate-600 hover:bg-slate-100'
+            }`}
+          >
+            Incomplete / Unknown ({incompleteSites.length})
           </button>
           <button
             type="button"
@@ -185,39 +317,6 @@ export const ResearchQueueView: React.FC<ResearchQueueViewProps> = ({
           >
             Failed ({failedSites.length})
           </button>
-          <button
-            type="button"
-            onClick={() => setSubTab('manual')}
-            className={`rounded-md px-3.5 py-2 text-xs font-medium transition-colors whitespace-nowrap ${
-              subTab === 'manual'
-                ? 'bg-slate-900 text-white'
-                : 'text-slate-600 hover:bg-slate-100'
-            }`}
-          >
-            Needs Manual Research ({manualSites.length})
-          </button>
-          <button
-            type="button"
-            onClick={() => setSubTab('inaccessible')}
-            className={`rounded-md px-3.5 py-2 text-xs font-medium transition-colors whitespace-nowrap ${
-              subTab === 'inaccessible'
-                ? 'bg-slate-900 text-white'
-                : 'text-slate-600 hover:bg-slate-100'
-            }`}
-          >
-            Website Inaccessible ({inaccessibleSites.length})
-          </button>
-          <button
-            type="button"
-            onClick={() => setSubTab('completed')}
-            className={`rounded-md px-3.5 py-2 text-xs font-medium transition-colors whitespace-nowrap ${
-              subTab === 'completed'
-                ? 'bg-slate-900 text-white'
-                : 'text-slate-600 hover:bg-slate-100'
-            }`}
-          >
-            Researched ({completedSites.length})
-          </button>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -227,8 +326,8 @@ export const ResearchQueueView: React.FC<ResearchQueueViewProps> = ({
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Filter results..."
-              className="w-48 rounded-md border border-slate-200 py-1.5 pl-8 pr-7 text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-700 focus:outline-none"
+              placeholder="Search domain, country, email, or categories..."
+              className="w-64 rounded-md border border-slate-200 py-1.5 pl-8 pr-7 text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-700 focus:outline-none"
             />
             {searchQuery && (
               <button
@@ -242,159 +341,335 @@ export const ResearchQueueView: React.FC<ResearchQueueViewProps> = ({
             )}
           </div>
           <select
-            value={fitFilter}
-            onChange={(e) => setFitFilter(e.target.value)}
-            aria-label="Filter by fit score"
+            value={countryFilter}
+            onChange={(e) => setCountryFilter(e.target.value)}
+            aria-label="Filter by country"
             className="rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-800"
           >
-            <option value="ALL">All Fit Scores</option>
-            <option value="High-Fit">High-Fit</option>
-            <option value="Medium-Fit">Medium-Fit</option>
-            <option value="Low-Fit">Low-Fit</option>
-            <option value="Unscored">Unscored</option>
+            <option value="ALL">All Countries</option>
+            {uniqueCountries.map((c) => (
+              <option key={c} value={c}>
+                {c}
+              </option>
+            ))}
           </select>
+          <MultiCategoryFilter
+            sites={sites}
+            selectedCategories={selectedCategories}
+            matchMode={categoryMatchMode}
+            onChangeSelected={setSelectedCategories}
+            onChangeMatchMode={setCategoryMatchMode}
+          />
         </div>
       </div>
 
-      {/* Queue List */}
-      <div className="rounded-lg border border-slate-200 bg-white">
+      {/* 3-Field Research Output Table */}
+      <div className="overflow-hidden rounded-lg border border-slate-200 bg-white">
         {activeList.length === 0 ? (
           <div className="px-6 py-12 text-center text-xs text-slate-500">
             {baseList.length === 0
-              ? 'No websites in this queue.'
+              ? 'No websites in this view.'
               : 'No websites match your current search/filter.'}
           </div>
         ) : (
-          <div className="divide-y divide-slate-100">
-            {activeList.map((site) => {
-              const draftEdit = manualEdits[site.id] || {
-                email: site.contactEmail === 'Not Found' ? '' : site.contactEmail,
-                country: site.country === 'Unknown' ? '' : site.country,
-                category: site.category === 'Unknown' ? '' : site.category,
-              };
-
-              return (
-                <div
-                  key={site.id}
-                  className="flex flex-col gap-3 px-6 py-4 lg:flex-row lg:items-center lg:justify-between"
-                >
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-2 text-sm">
-                      <span className="font-mono-tabular text-xs text-slate-400">
+          <div className="overflow-x-auto">
+            <table className="w-full border-collapse text-left text-xs">
+              <thead>
+                <tr className="border-b border-slate-200 bg-slate-50 text-slate-600">
+                  <th className="px-4 py-3 font-medium">No.</th>
+                  <th className="px-4 py-3 font-medium">Domain Name</th>
+                  <th className="px-4 py-3 font-medium">Country Name</th>
+                  <th className="px-4 py-3 font-medium">Categories</th>
+                  <th className="px-4 py-3 font-medium">Contact Email</th>
+                  <th className="px-4 py-3 font-medium">Status</th>
+                  <th className="px-4 py-3 font-medium">AI Overview &amp; Evidence</th>
+                  <th className="px-4 py-3 text-right font-medium">Action</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {activeList.map((site) => {
+                  const status = getStatusDisplay(site);
+                  const needsAgain = isIncompleteResearch(site);
+                  const sourceBadge =
+                    site.categorySource === 'google-ai-overview'
+                      ? {
+                          label: 'Google AI Overview',
+                          cls: 'border-emerald-200 bg-emerald-50 text-emerald-800',
+                        }
+                      : site.categorySource === 'url-context'
+                        ? {
+                            label: 'URL Context',
+                            cls: 'border-indigo-200 bg-indigo-50 text-indigo-800',
+                          }
+                        : site.categorySource === 'page-inspection'
+                          ? {
+                              label: 'Direct Inspection',
+                              cls: 'border-amber-200 bg-amber-50 text-amber-800',
+                            }
+                          : null;
+                  return (
+                    <tr key={site.id} className="hover:bg-slate-50/80">
+                      <td className="px-4 py-3 font-mono-tabular text-slate-400">
                         #{site.no}
-                      </span>
-                      <a
-                        href={site.websiteUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="font-semibold text-slate-900 hover:text-blue-700 hover:underline"
-                      >
-                        {site.domainName}
-                      </a>
-                      <span className="text-xs text-slate-400">·</span>
-                      <span className="text-xs text-slate-600">{site.country}</span>
-                      <span className="text-xs text-slate-400">·</span>
-                      <span className="text-xs text-slate-600">{site.category}</span>
-                      <span className="text-xs text-slate-400">·</span>
-                      <span className="text-xs font-medium text-slate-700">
-                        {site.fitScore}
-                      </span>
-                    </div>
-                    <p className="mt-1 text-xs text-slate-500">
-                      {site.remarks || site.websiteUrl}
-                    </p>
-                    {site.secondaryEmails && (
-                      <p className="mt-1 font-mono-tabular text-xs text-slate-500">
-                        Other emails found: {site.secondaryEmails}
-                      </p>
-                    )}
-                  </div>
-
-                  {subTab === 'manual' ? (
-                    <div className="flex flex-wrap items-center gap-2">
-                      <input
-                        type="email"
-                        placeholder="Verified contact email"
-                        value={draftEdit.email}
-                        onChange={(e) =>
-                          setManualEdits({
-                            ...manualEdits,
-                            [site.id]: { ...draftEdit, email: e.target.value },
-                          })
-                        }
-                        className="rounded-md border border-slate-200 px-2.5 py-1.5 font-mono-tabular text-xs"
-                      />
-                      <input
-                        type="text"
-                        placeholder="Country"
-                        value={draftEdit.country}
-                        onChange={(e) =>
-                          setManualEdits({
-                            ...manualEdits,
-                            [site.id]: { ...draftEdit, country: e.target.value },
-                          })
-                        }
-                        className="w-28 rounded-md border border-slate-200 px-2.5 py-1.5 text-xs"
-                      />
-                      <input
-                        type="text"
-                        placeholder="Category"
-                        value={draftEdit.category}
-                        onChange={(e) =>
-                          setManualEdits({
-                            ...manualEdits,
-                            [site.id]: { ...draftEdit, category: e.target.value },
-                          })
-                        }
-                        className="w-32 rounded-md border border-slate-200 px-2.5 py-1.5 text-xs"
-                      />
-                      <button
-                        type="button"
-                        onClick={() =>
-                          onManualResolve(
-                            site.id,
-                            draftEdit.email.trim() || 'Not Found',
-                            draftEdit.country.trim() || 'Unknown',
-                            draftEdit.category.trim() || 'Unknown'
-                          )
-                        }
-                        className="inline-flex items-center gap-1 rounded-md bg-emerald-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-800 whitespace-nowrap"
-                      >
-                        <Check className="h-3.5 w-3.5" />
-                        Save
-                      </button>
-                      <button
-                        type="button"
-                        disabled={isResearching}
-                        onClick={() => onResearchSingle(site)}
-                        className="inline-flex items-center gap-1 rounded-md border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
-                      >
-                        <RefreshCw className="h-3.5 w-3.5" />
-                        Retry
-                      </button>
-                    </div>
-                  ) : (
-                    <div className="flex items-center gap-3 shrink-0">
-                      <span className="font-mono-tabular text-xs text-slate-700">
-                        {site.contactEmail || 'Pending'}
-                      </span>
-                      <button
-                        type="button"
-                        disabled={isResearching}
-                        onClick={() => onResearchSingle(site)}
-                        className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap"
-                      >
-                        <RefreshCw className="h-3.5 w-3.5" />
-                        Research Now
-                      </button>
-                    </div>
-                  )}
-                </div>
-              );
-            })}
+                      </td>
+                      <td className="px-4 py-3">
+                        <div className="flex items-center gap-1.5">
+                          <span className="font-semibold text-slate-900">
+                            {site.domainName}
+                          </span>
+                          <a
+                            href={site.websiteUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="text-slate-400 hover:text-blue-700"
+                            aria-label={`Visit ${site.domainName}`}
+                          >
+                            <ExternalLink className="h-3 w-3" />
+                          </a>
+                        </div>
+                      </td>
+                      <td className="px-4 py-3">
+                        <span
+                          className={
+                            site.country && site.country !== 'Unknown'
+                              ? 'font-medium text-slate-800'
+                              : 'text-amber-700'
+                          }
+                        >
+                          {site.country || 'Unknown'}
+                        </span>
+                      </td>
+                      <td className="max-w-xs px-4 py-3">
+                        <CategoryTags
+                          site={site}
+                          onEditClick={() => {
+                            setEditingCategoriesSite(site);
+                            setDraftCategories(getSiteCategories(site));
+                          }}
+                        />
+                      </td>
+                      <td className="px-4 py-3">
+                        {isValidOutreachEmail(site.contactEmail).valid ? (
+                          <div>
+                            <span
+                              className="font-mono-tabular font-medium text-emerald-800"
+                              title={
+                                site.secondaryEmails
+                                  ? `Secondary: ${site.secondaryEmails}`
+                                  : site.contactEmail
+                              }
+                            >
+                              {site.contactEmail}
+                            </span>
+                            {site.secondaryEmails && (
+                              <p
+                                className="mt-0.5 max-w-[180px] truncate font-mono-tabular text-[11px] text-slate-400"
+                                title={site.secondaryEmails}
+                              >
+                                +{site.secondaryEmails.split(',').filter(Boolean).length} more:{' '}
+                                {site.secondaryEmails}
+                              </p>
+                            )}
+                          </div>
+                        ) : (
+                          <span className="text-slate-400">
+                            {site.contactEmail || 'Not Found'}
+                          </span>
+                        )}
+                      </td>
+                      <td className="px-4 py-3 whitespace-nowrap">
+                        <span className={`font-medium ${status.cls}`}>
+                          {status.label}
+                        </span>
+                      </td>
+                      <td className="max-w-md px-4 py-3 text-slate-600">
+                        {sourceBadge && (
+                          <div className="mb-1 flex flex-wrap items-center gap-1.5">
+                            <span
+                              className={`inline-block rounded border px-1.5 py-0.5 text-[10px] font-medium ${sourceBadge.cls}`}
+                            >
+                              {sourceBadge.label}
+                            </span>
+                            {site.searchQueries && site.searchQueries.length > 0 && (
+                              <span
+                                className="max-w-[180px] truncate text-[10px] text-slate-400"
+                                title={`Google Search queries: ${site.searchQueries.join(', ')}`}
+                              >
+                                Query: {site.searchQueries[0]}
+                              </span>
+                            )}
+                          </div>
+                        )}
+                        <p
+                          className="line-clamp-2 text-slate-700"
+                          title={site.aiOverview || site.remarks}
+                        >
+                          {site.aiOverview || site.remarks || '—'}
+                        </p>
+                        {site.aiOverview && site.remarks && site.remarks !== site.aiOverview && (
+                          <p
+                            className="mt-0.5 truncate text-[11px] text-slate-400"
+                            title={site.remarks}
+                          >
+                            {site.remarks}
+                          </p>
+                        )}
+                        {site.groundingSources && site.groundingSources.length > 0 && (
+                          <div className="mt-1 flex flex-wrap gap-2">
+                            {site.groundingSources.slice(0, 2).map((src) => (
+                              <a
+                                key={src.uri}
+                                href={src.uri}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1 text-[11px] text-blue-700 hover:underline"
+                              >
+                                <ExternalLink className="h-2.5 w-2.5" />
+                                <span className="max-w-[160px] truncate">
+                                  {src.title || src.uri}
+                                </span>
+                              </a>
+                            ))}
+                          </div>
+                        )}
+                      </td>
+                      <td className="px-4 py-3 text-right whitespace-nowrap">
+                        <div className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={isResearching}
+                            onClick={() => onDetectAiOverviewCategoriesSingle(site)}
+                            title="Detect and add categories using Google AI Overview"
+                            className="inline-flex items-center gap-1 rounded-md border border-blue-200 bg-blue-50 px-2.5 py-1.5 text-xs font-medium text-blue-800 hover:bg-blue-100 disabled:opacity-50 whitespace-nowrap"
+                          >
+                            <Sparkles className="h-3 w-3" />
+                            AI Overview
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isResearching}
+                            onClick={() => onResearchSingle(site)}
+                            className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap"
+                          >
+                            <RefreshCw
+                              className={`h-3.5 w-3.5 ${
+                                site.researchStatus === 'In Progress' ? 'animate-spin' : ''
+                              }`}
+                            />
+                            {needsAgain ? 'Research Again' : 'Research Now'}
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
           </div>
         )}
       </div>
+
+      {editingCategoriesSite && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 p-4"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="w-full max-w-lg rounded-lg border border-slate-200 bg-white p-6">
+            <div className="flex items-center justify-between border-b border-slate-200 pb-3">
+              <div>
+                <h3 className="text-base font-semibold text-slate-900">
+                  Manage Categories — {editingCategoriesSite.domainName}
+                </h3>
+                <p className="text-xs text-slate-500">
+                  First tag is the primary category; all tags are searchable and synced to your spreadsheet.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditingCategoriesSite(null)}
+                className="rounded p-1 text-slate-400 hover:bg-slate-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {editingCategoriesSite.aiOverview && (
+              <div className="mt-3 rounded-md border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700">
+                <span className="font-medium text-slate-900">AI Overview: </span>
+                {editingCategoriesSite.aiOverview}
+              </div>
+            )}
+
+            <div className="mt-3 flex items-center justify-between gap-2">
+              <span className="text-[11px] font-medium text-slate-600">
+                Detected &amp; custom category tags
+              </span>
+              <button
+                type="button"
+                disabled={isResearching || detectingModalCategories}
+                onClick={async () => {
+                  setDetectingModalCategories(true);
+                  try {
+                    const updated = await onDetectAiOverviewCategoriesSingle({
+                      ...editingCategoriesSite,
+                      categories: draftCategories,
+                      category: formatCategoriesString(draftCategories),
+                    });
+                    if (updated) {
+                      const nextCats = mergeCategories(
+                        draftCategories,
+                        getSiteCategories(updated),
+                        { canonicalOnly: false }
+                      );
+                      setDraftCategories(nextCats);
+                      setEditingCategoriesSite(updated);
+                    }
+                  } finally {
+                    setDetectingModalCategories(false);
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 rounded-md border border-blue-200 bg-blue-50 px-2.5 py-1 text-xs font-medium text-blue-800 hover:bg-blue-100 disabled:opacity-50"
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                {detectingModalCategories
+                  ? 'Detecting via AI Overview...'
+                  : 'Detect with Google AI Overview'}
+              </button>
+            </div>
+
+            <div className="mt-3">
+              <CategoryTagEditor
+                categories={draftCategories}
+                onChange={setDraftCategories}
+              />
+            </div>
+
+            <div className="mt-6 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setEditingCategoriesSite(null)}
+                className="rounded-md border border-slate-200 px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onUpdateSite(editingCategoriesSite.id, {
+                    categories: draftCategories,
+                    category: formatCategoriesString(draftCategories),
+                  });
+                  setEditingCategoriesSite(null);
+                }}
+                className="rounded-md bg-blue-700 px-4 py-2 text-xs font-medium text-white hover:bg-blue-800"
+              >
+                Save Categories
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

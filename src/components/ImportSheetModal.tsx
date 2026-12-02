@@ -3,10 +3,13 @@ import { FileSpreadsheet, Link2, Plus, Upload, X } from 'lucide-react';
 import {
   createOutreachSpreadsheet,
   fetchSpreadsheetMetadata,
-  readSheetColumnA,
+  readSheetImportRows,
   type SpreadsheetMetadata,
 } from '../services/googleSheets.ts';
-import { parseUploadedSpreadsheet } from '../services/outreachUtils.ts';
+import {
+  parseUploadedSpreadsheet,
+  type ImportedSiteInput,
+} from '../services/outreachUtils.ts';
 import type { SheetConfig } from '../shared/types.ts';
 
 interface ImportSheetModalProps {
@@ -15,7 +18,7 @@ interface ImportSheetModalProps {
   sheetConfig: SheetConfig;
   onClose: () => void;
   onSheetConnected: (meta: SpreadsheetMetadata, workingTab: string, sourceTab: string) => Promise<void>;
-  onImportUrls: (urls: string[], sourceLabel: string) => Promise<void>;
+  onImportUrls: (urls: Array<string | ImportedSiteInput>, sourceLabel: string) => Promise<void>;
   onRequireSignIn: () => Promise<void>;
 }
 
@@ -142,11 +145,15 @@ export const ImportSheetModal: React.FC<ImportSheetModalProps> = ({
     setErrorMsg('');
     try {
       await onSheetConnected(meta, selectedWorkingTab, selectedSourceTab);
-      const urls = await readSheetColumnA(accessToken, meta.spreadsheetId, selectedSourceTab);
-      if (urls.length === 0) {
+      const importedRows = await readSheetImportRows(
+        accessToken,
+        meta.spreadsheetId,
+        selectedSourceTab
+      );
+      if (importedRows.length === 0) {
         setStatusMsg(`Connected "${meta.title}", no new URLs found in "${selectedSourceTab}".`);
       } else {
-        await onImportUrls(urls, `Google Sheet (${selectedSourceTab})`);
+        await onImportUrls(importedRows, `Google Sheet (${selectedSourceTab})`);
         onClose();
       }
     } catch (err) {
@@ -162,11 +169,11 @@ export const ImportSheetModal: React.FC<ImportSheetModalProps> = ({
     setBusy(true);
     setErrorMsg('');
     try {
-      const urls = await parseUploadedSpreadsheet(file);
-      if (urls.length === 0) {
-        setErrorMsg('No URLs found in Column A of the uploaded file.');
+      const importedRows = await parseUploadedSpreadsheet(file);
+      if (importedRows.length === 0) {
+        setErrorMsg('No URLs found in the uploaded file.');
       } else {
-        await onImportUrls(urls, `File (${file.name})`);
+        await onImportUrls(importedRows, `File (${file.name})`);
         onClose();
       }
     } catch (err) {
@@ -391,7 +398,7 @@ export const ImportSheetModal: React.FC<ImportSheetModalProps> = ({
                   Upload .xlsx, .xls, or .csv file
                 </p>
                 <p className="mt-1 text-xs text-slate-500">
-                  Column A will be read as Website URLs. Duplicates are automatically removed and flagged in Original Data.
+                  Reads Website URLs plus optional Category/Categories (comma-separated), Country, DA, and Traffic columns. Duplicate domains merge categories automatically.
                 </p>
                 <label className="mt-4 inline-flex cursor-pointer items-center gap-2 rounded-md bg-blue-700 px-4 py-2 text-sm font-medium text-white hover:bg-blue-800">
                   <Upload className="h-4 w-4" />

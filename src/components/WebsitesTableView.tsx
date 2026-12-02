@@ -1,20 +1,32 @@
 import React, { useMemo, useState } from 'react';
-import { Archive, Download, Edit3, ExternalLink, FileSpreadsheet, History, RefreshCw, Search, Trash2, Upload, X } from 'lucide-react';
+import { Archive, Download, Edit3, ExternalLink, FileSpreadsheet, History, RefreshCw, Search, Sparkles, Trash2, Upload, X } from 'lucide-react';
 import {
   computeDealStatus,
   computeFinalReport,
   exportOutreachCsv,
   exportOutreachExcel,
 } from '../services/outreachUtils.ts';
+import {
+  formatCategoriesString,
+  getSiteCategories,
+  isResearchCompleted,
+  mergeCategories,
+  siteMatchesCategoryFilter,
+  siteMatchesSearchQuery,
+} from '../shared/researchCategories.ts';
 import type {
   ActivityLogEntry,
   EmailStatus,
-  FitScore,
   OriginalDataRow,
   ReplyStatus,
   ResearchStatus,
   WebsiteRow,
 } from '../shared/types.ts';
+import {
+  CategoryTagEditor,
+  CategoryTags,
+  MultiCategoryFilter,
+} from './CategoryControls.tsx';
 
 interface WebsitesTableViewProps {
   sites: WebsiteRow[];
@@ -22,10 +34,15 @@ interface WebsitesTableViewProps {
   activityLog: ActivityLogEntry[];
   syncingSheet: boolean;
   savingFinalResults?: boolean;
+  isResearching?: boolean;
   onOpenImport: () => void;
   onSyncToSheet: () => void;
   onSaveFinalResults: () => void;
   onUpdateSite: (siteId: string, patch: Partial<WebsiteRow>) => void;
+  onDeleteSite: (site: WebsiteRow) => void;
+  onDetectAiOverviewCategoriesSingle?: (
+    site: WebsiteRow
+  ) => Promise<WebsiteRow | null>;
   onClearAll: () => void;
 }
 
@@ -35,20 +52,27 @@ export const WebsitesTableView: React.FC<WebsitesTableViewProps> = ({
   activityLog,
   syncingSheet,
   savingFinalResults = false,
+  isResearching = false,
   onOpenImport,
   onSyncToSheet,
   onSaveFinalResults,
   onUpdateSite,
+  onDeleteSite,
+  onDetectAiOverviewCategoriesSingle,
   onClearAll,
 }) => {
   const [search, setSearch] = useState('');
+  const [selectedCategories, setSelectedCategories] = useState<string[]>([]);
+  const [categoryMatchMode, setCategoryMatchMode] = useState<'any' | 'all'>('any');
   const [researchFilter, setResearchFilter] = useState<string>('ALL');
   const [emailFilter, setEmailFilter] = useState<string>('ALL');
   const [replyFilter, setReplyFilter] = useState<string>('ALL');
   const [countryFilter, setCountryFilter] = useState<string>('ALL');
-  const [fitFilter, setFitFilter] = useState<string>('ALL');
-  const [sortBy, setSortBy] = useState<'no' | 'domain' | 'fit' | 'price' | 'status'>('no');
+  const [minDaFilter, setMinDaFilter] = useState<string>('');
+  const [minTrafficFilter, setMinTrafficFilter] = useState<string>('');
+  const [sortBy, setSortBy] = useState<'no' | 'domain' | 'price' | 'status'>('no');
   const [editingSite, setEditingSite] = useState<WebsiteRow | null>(null);
+  const [detectingAiCategories, setDetectingAiCategories] = useState(false);
   const [historySite, setHistorySite] = useState<WebsiteRow | null>(null);
   const [showOriginalTab, setShowOriginalTab] = useState(false);
 
@@ -71,65 +95,43 @@ export const WebsitesTableView: React.FC<WebsitesTableViewProps> = ({
   }, [activeSites]);
 
   const filteredSites = useMemo(() => {
-    const terms = search
-      .trim()
-      .toLowerCase()
-      .split(/\s+/)
-      .filter(Boolean);
+    const minDaVal = minDaFilter.trim() ? Number(minDaFilter.trim()) : null;
+    const minTrafficVal = minTrafficFilter.trim()
+      ? Number(minTrafficFilter.trim())
+      : null;
 
     const matched = activeSites.filter((s) => {
-      if (researchFilter !== 'ALL' && s.researchStatus !== researchFilter) return false;
+      if (!siteMatchesCategoryFilter(s, selectedCategories, categoryMatchMode)) {
+        return false;
+      }
+      if (researchFilter !== 'ALL') {
+        if (researchFilter === 'Completed') {
+          if (!isResearchCompleted(s.researchStatus)) return false;
+        } else if (s.researchStatus !== researchFilter) {
+          return false;
+        }
+      }
       if (emailFilter !== 'ALL' && s.emailStatus !== emailFilter) return false;
       if (replyFilter !== 'ALL' && s.replyStatus !== replyFilter) return false;
       if (countryFilter !== 'ALL' && s.country !== countryFilter) return false;
-      if (fitFilter !== 'ALL' && s.fitScore !== fitFilter) return false;
-      if (terms.length > 0) {
-        const hay = [
-          s.domainName,
-          s.websiteUrl,
-          s.country,
-          s.category,
-          s.contactEmail,
-          s.secondaryEmails,
-          s.remarks,
-          s.fitScore,
-          s.language,
-          s.researchStatus,
-          s.emailStatus,
-          s.replyStatus,
-          s.quotedPrice,
-          s.negotiationOffer || '',
-          s.negotiationStage2Offer || '',
-          s.negotiationStage3Rate || '',
-          s.publisherCounteroffer || '',
-          s.negotiationStage || '',
-          s.negotiationOutcome || '',
-          s.negotiationResponse || '',
-          s.paymentMethod || '',
-          s.backlinkTerms || '',
-          s.dealConfirmedAtPKT || '',
-          s.finalPrice,
-          s.termsOffered,
-        ]
-          .join(' ')
-          .toLowerCase();
-        if (!terms.every((t) => hay.includes(t))) return false;
+      if (minDaVal !== null && Number.isFinite(minDaVal) && minDaVal > 0) {
+        if ((s.da ?? -1) < minDaVal) return false;
       }
+      if (
+        minTrafficVal !== null &&
+        Number.isFinite(minTrafficVal) &&
+        minTrafficVal > 0
+      ) {
+        if ((s.monthlyTraffic ?? -1) < minTrafficVal) return false;
+      }
+      if (!siteMatchesSearchQuery(s, search)) return false;
       return true;
     });
 
     if (sortBy === 'no') return matched;
 
-    const fitRank: Record<string, number> = {
-      'High-Fit': 0,
-      'Medium-Fit': 1,
-      'Low-Fit': 2,
-      Unscored: 3,
-    };
-
     return [...matched].sort((a, b) => {
       if (sortBy === 'domain') return a.domainName.localeCompare(b.domainName);
-      if (sortBy === 'fit') return (fitRank[a.fitScore] ?? 9) - (fitRank[b.fitScore] ?? 9);
       if (sortBy === 'status') return a.researchStatus.localeCompare(b.researchStatus);
       if (sortBy === 'price') {
         const numA = Number((a.quotedPrice || '').replace(/[^\d.]/g, '')) || Number.POSITIVE_INFINITY;
@@ -138,14 +140,30 @@ export const WebsitesTableView: React.FC<WebsitesTableViewProps> = ({
       }
       return a.no - b.no;
     });
-  }, [activeSites, search, researchFilter, emailFilter, replyFilter, countryFilter, fitFilter, sortBy]);
+  }, [
+    activeSites,
+    search,
+    selectedCategories,
+    categoryMatchMode,
+    researchFilter,
+    emailFilter,
+    replyFilter,
+    countryFilter,
+    minDaFilter,
+    minTrafficFilter,
+    sortBy,
+  ]);
 
   const handleSaveEdit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingSite) return;
+    const cleanedCategories = getSiteCategories(editingSite);
     onUpdateSite(editingSite.id, {
       country: editingSite.country || 'Unknown',
-      category: editingSite.category || 'Unknown',
+      categories: cleanedCategories,
+      category: formatCategoriesString(cleanedCategories),
+      da: editingSite.da ?? null,
+      monthlyTraffic: editingSite.monthlyTraffic ?? null,
       contactEmail: editingSite.contactEmail || 'Not Found',
       secondaryEmails: editingSite.secondaryEmails,
       researchStatus: editingSite.researchStatus,
@@ -164,8 +182,10 @@ export const WebsitesTableView: React.FC<WebsitesTableViewProps> = ({
       backlinkTerms: editingSite.backlinkTerms || '',
       dealConfirmedAtPKT: editingSite.dealConfirmedAtPKT || '',
       termsOffered: editingSite.termsOffered,
-      fitScore: editingSite.fitScore,
       remarks: editingSite.remarks,
+      aiOverview: editingSite.aiOverview,
+      categorySource: editingSite.categorySource,
+      searchQueries: editingSite.searchQueries,
     });
     setEditingSite(null);
   };
@@ -275,85 +295,81 @@ export const WebsitesTableView: React.FC<WebsitesTableViewProps> = ({
       {!showOriginalTab ? (
         <>
           {/* Filter Bar */}
-          <div className="grid grid-cols-1 gap-2 rounded-lg border border-slate-200 bg-white p-4 sm:grid-cols-2 lg:grid-cols-7">
-            <div className="relative lg:col-span-2">
-              <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-slate-400" />
-              <input
-                type="text"
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                placeholder="Search domain, email, country, category, terms..."
-                className="w-full rounded-md border border-slate-200 py-1.5 pl-9 pr-8 text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-700 focus:outline-none"
+          <div className="space-y-2 rounded-lg border border-slate-200 bg-white p-4">
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-8">
+              <div className="relative lg:col-span-2">
+                <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-slate-400" />
+                <input
+                  type="text"
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  placeholder="Search domain, country, or categories (e.g. Finance, Tech)..."
+                  className="w-full rounded-md border border-slate-200 py-1.5 pl-9 pr-8 text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-700 focus:outline-none"
+                />
+                {search && (
+                  <button
+                    type="button"
+                    onClick={() => setSearch('')}
+                    className="absolute right-2.5 top-2 text-slate-400 hover:text-slate-700"
+                    aria-label="Clear search"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
+              <MultiCategoryFilter
+                sites={activeSites}
+                selectedCategories={selectedCategories}
+                matchMode={categoryMatchMode}
+                onChangeSelected={setSelectedCategories}
+                onChangeMatchMode={setCategoryMatchMode}
               />
-              {search && (
-                <button
-                  type="button"
-                  onClick={() => setSearch('')}
-                  className="absolute right-2.5 top-2 text-slate-400 hover:text-slate-700"
-                  aria-label="Clear search"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
-              )}
-            </div>
-            <select
-              value={researchFilter}
-              onChange={(e) => setResearchFilter(e.target.value)}
-              aria-label="Filter by research status"
-              className="rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-800"
-            >
-              <option value="ALL">All Research Statuses</option>
-              <option value="Pending">Pending</option>
-              <option value="Researched">Researched</option>
-              <option value="Failed">Failed</option>
-              <option value="Website Inaccessible">Website Inaccessible</option>
-              <option value="Needs Manual Research">Needs Manual Research</option>
-            </select>
-            <select
-              value={emailFilter}
-              onChange={(e) => setEmailFilter(e.target.value)}
-              aria-label="Filter by email status"
-              className="rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-800"
-            >
-              <option value="ALL">All Email Statuses</option>
-              <option value="Not Started">Not Started</option>
-              <option value="Sent">Sent</option>
-              <option value="Failed">Failed</option>
-              <option value="Skipped — No Email">Skipped — No Email</option>
-              <option value="Skipped — Invalid Email">Skipped — Invalid Email</option>
-              <option value="Pending Manual Action">Pending Manual Action</option>
-            </select>
-            <select
-              value={countryFilter}
-              onChange={(e) => setCountryFilter(e.target.value)}
-              aria-label="Filter by country"
-              className="rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-800"
-            >
-              <option value="ALL">All Countries</option>
-              {uniqueCountries.map((c) => (
-                <option key={c} value={c}>
-                  {c}
-                </option>
-              ))}
-            </select>
-            <select
-              value={fitFilter}
-              onChange={(e) => setFitFilter(e.target.value)}
-              aria-label="Filter by fit score"
-              className="rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-800"
-            >
-              <option value="ALL">All Fit Scores</option>
-              <option value="High-Fit">High-Fit</option>
-              <option value="Medium-Fit">Medium-Fit</option>
-              <option value="Low-Fit">Low-Fit</option>
-              <option value="Unscored">Unscored</option>
-            </select>
-            <div className="flex gap-2">
+              <select
+                value={countryFilter}
+                onChange={(e) => setCountryFilter(e.target.value)}
+                aria-label="Filter by country"
+                className="rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-800"
+              >
+                <option value="ALL">All Countries</option>
+                {uniqueCountries.map((c) => (
+                  <option key={c} value={c}>
+                    {c}
+                  </option>
+                ))}
+              </select>
+              <select
+                value={researchFilter}
+                onChange={(e) => setResearchFilter(e.target.value)}
+                aria-label="Filter by research status"
+                className="rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-800"
+              >
+                <option value="ALL">All Research Statuses</option>
+                <option value="Pending">Pending</option>
+                <option value="In Progress">In Progress</option>
+                <option value="Completed">Completed</option>
+                <option value="Failed">Failed</option>
+                <option value="Website Inaccessible">Website Inaccessible</option>
+                <option value="Needs Manual Research">Needs Manual Research</option>
+              </select>
+              <select
+                value={emailFilter}
+                onChange={(e) => setEmailFilter(e.target.value)}
+                aria-label="Filter by email status"
+                className="rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-800"
+              >
+                <option value="ALL">All Email Statuses</option>
+                <option value="Not Started">Not Started</option>
+                <option value="Sent">Sent</option>
+                <option value="Failed">Failed</option>
+                <option value="Skipped — No Email">Skipped — No Email</option>
+                <option value="Skipped — Invalid Email">Skipped — Invalid Email</option>
+                <option value="Pending Manual Action">Pending Manual Action</option>
+              </select>
               <select
                 value={replyFilter}
                 onChange={(e) => setReplyFilter(e.target.value)}
                 aria-label="Filter by reply status"
-                className="w-full rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-800"
+                className="rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-800"
               >
                 <option value="ALL">All Replies</option>
                 <option value="No Reply">No Reply</option>
@@ -365,17 +381,63 @@ export const WebsitesTableView: React.FC<WebsitesTableViewProps> = ({
               <select
                 value={sortBy}
                 onChange={(e) =>
-                  setSortBy(e.target.value as 'no' | 'domain' | 'fit' | 'price' | 'status')
+                  setSortBy(e.target.value as 'no' | 'domain' | 'price' | 'status')
                 }
                 aria-label="Sort results"
-                className="w-full rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-800"
+                className="rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-800"
               >
                 <option value="no">Sort: Order</option>
-                <option value="fit">Sort: Fit Score</option>
                 <option value="domain">Sort: Domain</option>
                 <option value="status">Sort: Status</option>
                 <option value="price">Sort: Price</option>
               </select>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 pt-1 text-xs">
+              <div className="flex items-center gap-1.5">
+                <label className="text-[11px] text-slate-500">Min DA</label>
+                <input
+                  type="number"
+                  min={0}
+                  max={100}
+                  value={minDaFilter}
+                  onChange={(e) => setMinDaFilter(e.target.value)}
+                  placeholder="Any"
+                  className="w-20 rounded-md border border-slate-200 px-2 py-1 font-mono-tabular text-xs text-slate-800 placeholder:text-slate-400 focus:border-blue-700 focus:outline-none"
+                />
+              </div>
+              <div className="flex items-center gap-1.5">
+                <label className="text-[11px] text-slate-500">Min Traffic</label>
+                <input
+                  type="number"
+                  min={0}
+                  value={minTrafficFilter}
+                  onChange={(e) => setMinTrafficFilter(e.target.value)}
+                  placeholder="Any"
+                  className="w-24 rounded-md border border-slate-200 px-2 py-1 font-mono-tabular text-xs text-slate-800 placeholder:text-slate-400 focus:border-blue-700 focus:outline-none"
+                />
+              </div>
+              {(selectedCategories.length > 0 ||
+                countryFilter !== 'ALL' ||
+                minDaFilter ||
+                minTrafficFilter ||
+                search) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearch('');
+                    setSelectedCategories([]);
+                    setCountryFilter('ALL');
+                    setResearchFilter('ALL');
+                    setEmailFilter('ALL');
+                    setReplyFilter('ALL');
+                    setMinDaFilter('');
+                    setMinTrafficFilter('');
+                  }}
+                  className="ml-auto text-xs font-medium text-blue-700 hover:underline"
+                >
+                  Reset Filters ({filteredSites.length} shown)
+                </button>
+              )}
             </div>
           </div>
 
@@ -408,11 +470,13 @@ export const WebsitesTableView: React.FC<WebsitesTableViewProps> = ({
                 <table className="w-full border-collapse text-left text-xs">
                   <thead>
                     <tr className="border-b border-slate-200 bg-slate-50 text-slate-600">
+                      <th className="px-3 py-2.5 font-medium">Actions</th>
                       <th className="px-3 py-2.5 font-medium">No.</th>
                       <th className="px-3 py-2.5 font-medium">Domain / URL</th>
                       <th className="px-3 py-2.5 font-medium">Country</th>
-                      <th className="px-3 py-2.5 font-medium">Category</th>
-                      <th className="px-3 py-2.5 font-medium">Fit</th>
+                      <th className="px-3 py-2.5 font-medium">Categories</th>
+                      <th className="px-3 py-2.5 font-medium text-right">DA</th>
+                      <th className="px-3 py-2.5 font-medium text-right">Traffic</th>
                       <th className="px-3 py-2.5 font-medium">Contact Email</th>
                       <th className="px-3 py-2.5 font-medium">Research Status</th>
                       <th className="px-3 py-2.5 font-medium">Email Status</th>
@@ -426,12 +490,51 @@ export const WebsitesTableView: React.FC<WebsitesTableViewProps> = ({
                       <th className="px-3 py-2.5 font-medium text-right">Final Price</th>
                       <th className="px-3 py-2.5 font-medium">Deal Terms</th>
                       <th className="px-3 py-2.5 font-medium">Remarks</th>
-                      <th className="px-3 py-2.5 font-medium text-right">Edit</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
                     {filteredSites.map((s) => (
                       <tr key={s.id} className="hover:bg-slate-50/80">
+                        <td className="px-3 py-2.5 whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => setEditingSite({ ...s, finalPrice: s.finalPrice || '' })}
+                              className="inline-flex items-center gap-1 rounded px-2 py-1 text-slate-600 hover:bg-slate-100 hover:text-slate-900"
+                            >
+                              <Edit3 className="h-3.5 w-3.5" />
+                              Edit
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onDeleteSite(s)}
+                              disabled={isResearching}
+                              className="inline-flex items-center gap-1 rounded px-2 py-1 text-rose-600 hover:bg-rose-50 hover:text-rose-800 disabled:cursor-not-allowed disabled:opacity-40"
+                              title={
+                                isResearching
+                                  ? 'Stop active research before deleting a website'
+                                  : `Delete ${s.domainName}`
+                              }
+                              aria-label={`Delete ${s.domainName}`}
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                              Delete
+                            </button>
+                            {(s.emailStatus === 'Sent' ||
+                              Boolean(s.emailHistory?.length) ||
+                              Boolean(s.initialEmailBody)) && (
+                              <button
+                                type="button"
+                                onClick={() => setHistorySite(s)}
+                                className="inline-flex items-center gap-1 rounded px-2 py-1 text-slate-600 hover:bg-slate-100 hover:text-slate-900"
+                                title="View complete email & negotiation history"
+                              >
+                                <History className="h-3.5 w-3.5" />
+                                History
+                              </button>
+                            )}
+                          </div>
+                        </td>
                         <td className="px-3 py-2.5 font-mono-tabular text-slate-500">
                           {s.no}
                         </td>
@@ -452,19 +555,34 @@ export const WebsitesTableView: React.FC<WebsitesTableViewProps> = ({
                           </div>
                         </td>
                         <td className="px-3 py-2.5 text-slate-700">{s.country}</td>
-                        <td className="px-3 py-2.5 text-slate-700">{s.category}</td>
-                        <td className="px-3 py-2.5">
-                          <span
-                            className={`font-medium ${
-                              s.fitScore === 'High-Fit'
-                                ? 'text-emerald-700'
-                                : s.fitScore === 'Low-Fit'
-                                  ? 'text-rose-700'
-                                  : 'text-slate-600'
-                            }`}
-                          >
-                            {s.fitScore}
-                          </span>
+                        <td className="min-w-[180px] max-w-xs px-3 py-2.5">
+                          <CategoryTags
+                            site={s}
+                            maxVisible={4}
+                            onEditClick={() =>
+                              setEditingSite({
+                                ...s,
+                                categories: getSiteCategories(s),
+                                finalPrice: s.finalPrice || '',
+                              })
+                            }
+                          />
+                          {s.categorySource === 'google-ai-overview' && (
+                            <span
+                              className="mt-1 inline-block text-[10px] font-medium text-emerald-700"
+                              title={s.aiOverview || 'Detected via Google AI Overview'}
+                            >
+                              via Google AI Overview
+                            </span>
+                          )}
+                        </td>
+                        <td className="px-3 py-2.5 text-right font-mono-tabular text-slate-700">
+                          {s.da ?? '—'}
+                        </td>
+                        <td className="px-3 py-2.5 text-right font-mono-tabular text-slate-700">
+                          {s.monthlyTraffic !== undefined && s.monthlyTraffic !== null
+                            ? s.monthlyTraffic.toLocaleString()
+                            : '—'}
                         </td>
                         <td className="px-3 py-2.5 font-mono-tabular text-slate-800">
                           {s.contactEmail || '—'}
@@ -472,17 +590,19 @@ export const WebsitesTableView: React.FC<WebsitesTableViewProps> = ({
                         <td className="px-3 py-2.5">
                           <span
                             className={`font-medium ${
-                              s.researchStatus === 'Researched'
+                              isResearchCompleted(s.researchStatus)
                                 ? 'text-emerald-700'
-                                : s.researchStatus === 'Failed' ||
-                                    s.researchStatus === 'Website Inaccessible'
-                                  ? 'text-rose-700'
-                                  : s.researchStatus === 'Needs Manual Research'
-                                    ? 'text-amber-700'
-                                    : 'text-slate-500'
+                                : s.researchStatus === 'In Progress'
+                                  ? 'text-blue-700'
+                                  : s.researchStatus === 'Failed' ||
+                                      s.researchStatus === 'Website Inaccessible'
+                                    ? 'text-rose-700'
+                                    : s.researchStatus === 'Needs Manual Research'
+                                      ? 'text-amber-700'
+                                      : 'text-slate-500'
                             }`}
                           >
-                            {s.researchStatus}
+                            {s.researchStatus === 'Researched' ? 'Completed' : s.researchStatus}
                           </span>
                         </td>
                         <td className="px-3 py-2.5">
@@ -550,31 +670,6 @@ export const WebsitesTableView: React.FC<WebsitesTableViewProps> = ({
                           title={s.remarks}
                         >
                           {s.remarks || '—'}
-                        </td>
-                        <td className="px-3 py-2.5 text-right whitespace-nowrap">
-                          <div className="inline-flex items-center gap-1">
-                            {(s.emailStatus === 'Sent' ||
-                              Boolean(s.emailHistory?.length) ||
-                              Boolean(s.initialEmailBody)) && (
-                              <button
-                                type="button"
-                                onClick={() => setHistorySite(s)}
-                                className="inline-flex items-center gap-1 rounded px-2 py-1 text-slate-600 hover:bg-slate-100 hover:text-slate-900"
-                                title="View complete email & negotiation history"
-                              >
-                                <History className="h-3.5 w-3.5" />
-                                History
-                              </button>
-                            )}
-                            <button
-                              type="button"
-                              onClick={() => setEditingSite({ ...s, finalPrice: s.finalPrice || '' })}
-                              className="inline-flex items-center gap-1 rounded px-2 py-1 text-slate-600 hover:bg-slate-100 hover:text-slate-900"
-                            >
-                              <Edit3 className="h-3.5 w-3.5" />
-                              Edit
-                            </button>
-                          </div>
                         </td>
                       </tr>
                     ))}
@@ -658,7 +753,7 @@ export const WebsitesTableView: React.FC<WebsitesTableViewProps> = ({
         >
           <form
             onSubmit={handleSaveEdit}
-            className="w-full max-w-xl rounded-lg border border-slate-200 bg-white p-6"
+            className="max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-lg border border-slate-200 bg-white p-6"
           >
             <div className="flex items-center justify-between border-b border-slate-200 pb-3">
               <div>
@@ -688,15 +783,119 @@ export const WebsitesTableView: React.FC<WebsitesTableViewProps> = ({
                   className="mt-1 w-full rounded-md border border-slate-200 px-3 py-1.5 text-sm"
                 />
               </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-700">Category</label>
-                <input
-                  type="text"
-                  value={editingSite.category}
-                  onChange={(e) =>
-                    setEditingSite({ ...editingSite, category: e.target.value })
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700">DA</label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={100}
+                    value={editingSite.da ?? ''}
+                    onChange={(e) =>
+                      setEditingSite({
+                        ...editingSite,
+                        da: e.target.value === '' ? null : Number(e.target.value),
+                      })
+                    }
+                    placeholder="Optional"
+                    className="mt-1 w-full rounded-md border border-slate-200 px-3 py-1.5 font-mono-tabular text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700">
+                    Monthly Traffic
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={editingSite.monthlyTraffic ?? ''}
+                    onChange={(e) =>
+                      setEditingSite({
+                        ...editingSite,
+                        monthlyTraffic:
+                          e.target.value === '' ? null : Number(e.target.value),
+                      })
+                    }
+                    placeholder="Optional"
+                    className="mt-1 w-full rounded-md border border-slate-200 px-3 py-1.5 font-mono-tabular text-sm"
+                  />
+                </div>
+              </div>
+              <div className="sm:col-span-2">
+                <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
+                  <label className="block text-xs font-medium text-slate-700">
+                    Categories (Primary first, multi-niche supported)
+                  </label>
+                  {onDetectAiOverviewCategoriesSingle && (
+                    <button
+                      type="button"
+                      disabled={isResearching || detectingAiCategories}
+                      onClick={async () => {
+                        setDetectingAiCategories(true);
+                        try {
+                          const updated = await onDetectAiOverviewCategoriesSingle(editingSite);
+                          if (updated) {
+                            const merged = mergeCategories(
+                              getSiteCategories(editingSite),
+                              getSiteCategories(updated),
+                              { canonicalOnly: false }
+                            );
+                            setEditingSite((prev) =>
+                              prev
+                                ? {
+                                    ...prev,
+                                    country:
+                                      prev.country && prev.country !== 'Unknown'
+                                        ? prev.country
+                                        : updated.country,
+                                    categories: merged,
+                                    category: formatCategoriesString(merged),
+                                    aiOverview: updated.aiOverview || prev.aiOverview,
+                                    categorySource:
+                                      updated.categorySource || prev.categorySource,
+                                    searchQueries:
+                                      updated.searchQueries || prev.searchQueries,
+                                    groundingSources:
+                                      updated.groundingSources || prev.groundingSources,
+                                    remarks: updated.remarks || prev.remarks,
+                                  }
+                                : prev
+                            );
+                          }
+                        } finally {
+                          setDetectingAiCategories(false);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-blue-200 bg-blue-50 px-2.5 py-1 text-xs font-medium text-blue-800 hover:bg-blue-100 disabled:opacity-50"
+                    >
+                      <Sparkles className="h-3.5 w-3.5" />
+                      {detectingAiCategories
+                        ? 'Detecting via AI Overview...'
+                        : 'Detect Categories with Google AI Overview'}
+                    </button>
+                  )}
+                </div>
+                {editingSite.aiOverview && (
+                  <div className="mb-2 rounded-md border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700">
+                    <span className="font-medium text-slate-900">
+                      {editingSite.categorySource === 'google-ai-overview'
+                        ? 'Google AI Overview: '
+                        : editingSite.categorySource === 'url-context'
+                          ? 'URL Context Overview: '
+                          : 'Page Inspection Overview: '}
+                    </span>
+                    {editingSite.aiOverview}
+                  </div>
+                )}
+                <CategoryTagEditor
+                  categories={getSiteCategories(editingSite)}
+                  onChange={(nextCats) =>
+                    setEditingSite({
+                      ...editingSite,
+                      categories: nextCats,
+                      category: formatCategoriesString(nextCats),
+                    })
                   }
-                  className="mt-1 w-full rounded-md border border-slate-200 px-3 py-1.5 text-sm"
                 />
               </div>
               <div>
@@ -740,7 +939,9 @@ export const WebsitesTableView: React.FC<WebsitesTableViewProps> = ({
                   className="mt-1 w-full rounded-md border border-slate-200 bg-white px-3 py-1.5 text-sm"
                 >
                   <option value="Pending">Pending</option>
-                  <option value="Researched">Researched</option>
+                  <option value="In Progress">In Progress</option>
+                  <option value="Completed">Completed</option>
+                  <option value="Researched">Researched (Legacy)</option>
                   <option value="Failed">Failed</option>
                   <option value="Website Inaccessible">Website Inaccessible</option>
                   <option value="Needs Manual Research">Needs Manual Research</option>
@@ -787,24 +988,6 @@ export const WebsitesTableView: React.FC<WebsitesTableViewProps> = ({
                   <option value="Replied — Price Quoted">Replied — Price Quoted</option>
                   <option value="Replied — Declined">Replied — Declined</option>
                   <option value="Bounced">Bounced</option>
-                </select>
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-700">Fit Score</label>
-                <select
-                  value={editingSite.fitScore}
-                  onChange={(e) =>
-                    setEditingSite({
-                      ...editingSite,
-                      fitScore: e.target.value as FitScore,
-                    })
-                  }
-                  className="mt-1 w-full rounded-md border border-slate-200 bg-white px-3 py-1.5 text-sm"
-                >
-                  <option value="High-Fit">High-Fit</option>
-                  <option value="Medium-Fit">Medium-Fit</option>
-                  <option value="Low-Fit">Low-Fit</option>
-                  <option value="Unscored">Unscored</option>
                 </select>
               </div>
               <div>

@@ -131,8 +131,9 @@ export const FinalReportView: React.FC<FinalReportViewProps> = ({
               <span className="text-slate-600">Emails Not Found</span>
               <span className="font-mono-tabular font-semibold text-amber-700">{report.collection.emailsNotFound}</span>
             </div>
-            <div className="px-6 py-3 text-xs text-slate-500">
-              Countries: {report.collection.uniqueCountries.join(', ') || 'None confirmed yet'}
+            <div className="px-6 py-3 text-xs text-slate-500 space-y-1">
+              <p>Countries: {report.collection.uniqueCountries.join(', ') || 'None confirmed yet'}</p>
+              <p>Categories: {report.collection.uniqueCategories.join(', ') || 'None confirmed yet'}</p>
             </div>
           </div>
         </div>
