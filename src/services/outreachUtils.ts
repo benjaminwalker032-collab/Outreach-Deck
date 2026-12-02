@@ -187,27 +187,30 @@ export function mergeEmailHistory(
   additions: EmailHistoryEntry[]
 ): EmailHistoryEntry[] {
   const map = new Map<string, EmailHistoryEntry>();
+  const normBody = (b: string) => (b || '').replace(/\r\n/g, '\n').trim();
   const makeFallbackKey = (item: EmailHistoryEntry) =>
-    `${item.direction}|${item.timestampPKT}|${item.body.trim().slice(0, 100)}`;
+    `${item.direction}|${item.timestampPKT}|${normBody(item.body).slice(0, 100)}`;
 
   for (const item of existing || []) {
     map.set(item.id || makeFallbackKey(item), item);
   }
   for (const item of additions) {
     const idKey = item.id || makeFallbackKey(item);
-    // Check if an equivalent entry with fallback key already exists
+    const itemNorm = normBody(item.body);
     const dupByContent = Array.from(map.values()).find(
       (prev) =>
-        prev.id === item.id ||
+        (Boolean(item.id) && prev.id === item.id) ||
         (prev.direction === item.direction &&
-          prev.body.trim() === item.body.trim() &&
+          normBody(prev.body) === itemNorm &&
           prev.timestampPKT === item.timestampPKT)
     );
     if (!dupByContent) {
       map.set(idKey, item);
     }
   }
-  return Array.from(map.values());
+  return Array.from(map.values()).sort((a, b) =>
+    (a.timestampPKT || '').localeCompare(b.timestampPKT || '')
+  );
 }
 
 export function buildFollowUpDraftText(

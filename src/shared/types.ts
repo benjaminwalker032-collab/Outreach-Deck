@@ -150,6 +150,7 @@ export interface WebsiteRow {
   fitScore: FitScore;
   language: SiteLanguage;
   gmailThreadId: string;
+  replyThreadId?: string;
   gmailMessageId: string;
   senderAccount: string;
   followUpCount: number;
@@ -244,6 +245,7 @@ export interface GmailReplyItem {
   extractedPrice: string;
   extractedTerms: string;
   numericPrice: number | null;
+  matchType?: 'Thread Reply' | 'New Email (Matched)' | 'Domain Match';
 }
 
 export interface SheetConfig {

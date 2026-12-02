@@ -1,4 +1,4 @@
-import { formatPKTDateTime } from '../shared/timezone.ts';
+import { formatPKTDateTime, parsePKTDateTimeToMs } from '../shared/timezone.ts';
 import type { WebsiteRow } from '../shared/types.ts';
 
 const GMAIL_BASE = 'https://gmail.googleapis.com/gmail/v1/users/me';
@@ -325,6 +325,7 @@ export async function sendGmailEmail(
 
 export interface ThreadHistoryMessage {
   messageId: string;
+  threadId?: string;
   direction: 'Outgoing' | 'Incoming';
   fromEmail: string;
   toEmail: string;
@@ -344,7 +345,493 @@ export interface RawThreadReply {
   threadId: string;
   messageId: string;
   receivedAtPKT: string;
+  matchType?: 'Thread Reply' | 'New Email (Matched)' | 'Domain Match';
   allMessages: ThreadHistoryMessage[];
+}
+
+export function extractEmailAddress(headerVal: string): string {
+  const match = (headerVal || '').match(/<([^>\s]+@[^>\s]+)>/);
+  if (match) return match[1].trim();
+  const bare = (headerVal || '').match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/);
+  return bare ? bare[0].trim() : '';
+}
+
+export function extractAllEmailAddresses(headerVal: string): string[] {
+  const matches = (headerVal || '').match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g) || [];
+  return Array.from(new Set(matches.map((m) => m.trim().toLowerCase())));
+}
+
+const FREE_WEBMAIL_DOMAINS = new Set([
+  'gmail.com',
+  'googlemail.com',
+  'yahoo.com',
+  'yahoo.co.uk',
+  'outlook.com',
+  'hotmail.com',
+  'live.com',
+  'msn.com',
+  'icloud.com',
+  'me.com',
+  'proton.me',
+  'protonmail.com',
+  'aol.com',
+  'zoho.com',
+  'yandex.com',
+  'yandex.ru',
+  'gmx.com',
+  'mail.com',
+]);
+
+const SUBJECT_STOPWORDS = new Set([
+  're',
+  'fwd',
+  'fw',
+  'hi',
+  'hello',
+  'hey',
+  'the',
+  'and',
+  'for',
+  'with',
+  'your',
+  'our',
+  'you',
+  'from',
+  'about',
+  'regarding',
+  'inquiry',
+  'question',
+  'info',
+]);
+
+function isAutomatedSenderAddress(email: string): boolean {
+  const lower = (email || '').toLowerCase();
+  return (
+    lower.startsWith('noreply@') ||
+    lower.startsWith('no-reply@') ||
+    lower.startsWith('donotreply@') ||
+    lower.startsWith('do-not-reply@') ||
+    lower.startsWith('notifications@') ||
+    lower.startsWith('newsletter@') ||
+    lower.startsWith('billing@') ||
+    lower.startsWith('receipts@') ||
+    lower.startsWith('alerts@') ||
+    lower.startsWith('automated@')
+  );
+}
+
+function isBounceMessage(fromHeader: string, subject: string, bodyText: string): boolean {
+  const lowerFrom = (fromHeader || '').toLowerCase();
+  const lowerSubj = (subject || '').toLowerCase();
+  const lowerBody = (bodyText || '').toLowerCase();
+  if (lowerFrom.includes('mailer-daemon') || lowerFrom.includes('postmaster')) {
+    return true;
+  }
+  return (
+    (lowerSubj.includes('delivery status notification') ||
+      lowerSubj.includes('undeliverable') ||
+      lowerSubj.includes('mail delivery failed') ||
+      lowerSubj.includes('returned mail')) &&
+    (lowerBody.includes('550 ') ||
+      lowerBody.includes('address not found') ||
+      lowerBody.includes('user unknown') ||
+      lowerBody.includes('could not be delivered'))
+  );
+}
+
+export function getSiteContactEmails(site: WebsiteRow): {
+  primaryEmails: string[];
+  secondaryEmails: string[];
+  allEmails: string[];
+  siteEmailDomains: string[];
+} {
+  const primarySet = new Set<string>();
+  const secondarySet = new Set<string>();
+  const domainSet = new Set<string>();
+
+  const addEmail = (raw: string | undefined, targetSet: Set<string>) => {
+    for (const addr of extractAllEmailAddresses(raw || '')) {
+      if (addr) targetSet.add(addr);
+    }
+  };
+
+  addEmail(site.contactEmail, primarySet);
+  for (const entry of site.emailHistory || []) {
+    if (entry.direction === 'Outgoing') {
+      addEmail(entry.toEmail, primarySet);
+    }
+  }
+  for (const part of (site.secondaryEmails || '').split(/[,;\n]+/)) {
+    for (const addr of extractAllEmailAddresses(part)) {
+      if (!primarySet.has(addr)) secondarySet.add(addr);
+    }
+  }
+
+  const allEmails = Array.from(new Set([...primarySet, ...secondarySet]));
+  const cleanSiteDomain = (site.domainName || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^www\./, '');
+  if (cleanSiteDomain) {
+    domainSet.add(cleanSiteDomain);
+  }
+  for (const addr of allEmails) {
+    const emailDomain = addr.split('@')[1] || '';
+    if (emailDomain && !FREE_WEBMAIL_DOMAINS.has(emailDomain)) {
+      domainSet.add(emailDomain);
+    }
+  }
+
+  return {
+    primaryEmails: Array.from(primarySet),
+    secondaryEmails: Array.from(secondarySet),
+    allEmails,
+    siteEmailDomains: Array.from(domainSet),
+  };
+}
+
+function getSiteOutreachStartMs(site: WebsiteRow): number | null {
+  const candidates: number[] = [];
+  const sentMs = parsePKTDateTimeToMs(site.emailSentDate || '');
+  if (sentMs !== null) candidates.push(sentMs);
+  for (const entry of site.emailHistory || []) {
+    if (entry.direction === 'Outgoing') {
+      const ms = parsePKTDateTimeToMs(entry.timestampPKT || '');
+      if (ms !== null) candidates.push(ms);
+    }
+  }
+  if (candidates.length === 0) return null;
+  return Math.min(...candidates);
+}
+
+function tokenizeSubject(subject: string): string[] {
+  return (subject || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9áéíóúüñ]+/gi, ' ')
+    .split(/\s+/)
+    .filter((w) => w.length >= 3 && !SUBJECT_STOPWORDS.has(w));
+}
+
+export interface IncomingMessageCandidate {
+  messageId: string;
+  threadId: string;
+  fromHeader: string;
+  replyToHeader?: string;
+  toHeader?: string;
+  deliveredToHeader?: string;
+  subject: string;
+  bodyText: string;
+  timestampMs: number;
+  inReplyTo?: string;
+  references?: string;
+}
+
+export interface MessageSiteMatchScore {
+  score: number;
+  matchType: 'Thread Reply' | 'New Email (Matched)' | 'Domain Match';
+  matchReason: string;
+  isBounce: boolean;
+  mentionsDomain: boolean;
+  outreachDeltaMs: number;
+}
+
+export function scoreIncomingMessageForSite(
+  msg: IncomingMessageCandidate,
+  site: WebsiteRow,
+  senderEmail: string
+): MessageSiteMatchScore {
+  const lowerSender = (senderEmail || '').trim().toLowerCase();
+  const fromAddr = extractEmailAddress(msg.fromHeader).toLowerCase();
+  const replyToAddr = extractEmailAddress(msg.replyToHeader || '').toLowerCase();
+  const isBounce = isBounceMessage(msg.fromHeader, msg.subject, msg.bodyText);
+
+  if (fromAddr && fromAddr === lowerSender && !isBounce) {
+    return {
+      score: 0,
+      matchType: 'Thread Reply',
+      matchReason: 'Outgoing sender message',
+      isBounce: false,
+      mentionsDomain: false,
+      outreachDeltaMs: Number.MAX_SAFE_INTEGER,
+    };
+  }
+
+  const sameThread =
+    Boolean(msg.threadId) &&
+    (msg.threadId === site.gmailThreadId ||
+      (Boolean(site.replyThreadId) && msg.threadId === site.replyThreadId));
+
+  const replyHeadersBlob = `${msg.inReplyTo || ''} ${msg.references || ''}`.toLowerCase();
+  const replyHeaderMatch =
+    Boolean(replyHeadersBlob.trim()) &&
+    ((Boolean(site.gmailMessageId) &&
+      replyHeadersBlob.includes(site.gmailMessageId.toLowerCase())) ||
+      (site.emailHistory || []).some(
+        (e) =>
+          e.direction === 'Outgoing' &&
+          Boolean(e.id) &&
+          replyHeadersBlob.includes(e.id.toLowerCase())
+      ));
+
+  if (
+    !sameThread &&
+    !isBounce &&
+    (isAutomatedSenderAddress(fromAddr) ||
+      (replyToAddr && isAutomatedSenderAddress(replyToAddr)))
+  ) {
+    return {
+      score: 0,
+      matchType: 'New Email (Matched)',
+      matchReason: 'Automated no-reply sender',
+      isBounce: false,
+      mentionsDomain: false,
+      outreachDeltaMs: Number.MAX_SAFE_INTEGER,
+    };
+  }
+
+  const outreachStartMs = getSiteOutreachStartMs(site);
+  if (
+    !sameThread &&
+    !replyHeaderMatch &&
+    outreachStartMs !== null &&
+    msg.timestampMs < outreachStartMs - 10 * 60 * 1000
+  ) {
+    return {
+      score: 0,
+      matchType: 'New Email (Matched)',
+      matchReason: 'Sent prior to outreach',
+      isBounce,
+      mentionsDomain: false,
+      outreachDeltaMs: Number.MAX_SAFE_INTEGER,
+    };
+  }
+
+  const { primaryEmails, secondaryEmails, allEmails, siteEmailDomains } =
+    getSiteContactEmails(site);
+
+  const senderCandidates = Array.from(
+    new Set([fromAddr, replyToAddr].filter(Boolean))
+  );
+  const exactPrimaryMatch = senderCandidates.some((addr) =>
+    primaryEmails.includes(addr)
+  );
+  const exactSecondaryMatch = senderCandidates.some((addr) =>
+    secondaryEmails.includes(addr)
+  );
+
+  const senderDomains = senderCandidates
+    .map((addr) => addr.split('@')[1] || '')
+    .filter((d) => d && !FREE_WEBMAIL_DOMAINS.has(d));
+  const sameSiteDomainMatch = senderDomains.some((sd) =>
+    siteEmailDomains.some(
+      (siteDom) =>
+        sd === siteDom || sd.endsWith(`.${siteDom}`) || siteDom.endsWith(`.${sd}`)
+    )
+  );
+
+  const combinedTextLower = `${msg.subject}\n${msg.bodyText}`.toLowerCase();
+  const cleanSiteDomain = (site.domainName || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^www\./, '');
+  const bounceForSite =
+    isBounce &&
+    (allEmails.some((e) => combinedTextLower.includes(e)) ||
+      (Boolean(cleanSiteDomain) && combinedTextLower.includes(cleanSiteDomain)));
+
+  if (
+    !sameThread &&
+    !replyHeaderMatch &&
+    !exactPrimaryMatch &&
+    !exactSecondaryMatch &&
+    !sameSiteDomainMatch &&
+    !bounceForSite
+  ) {
+    return {
+      score: 0,
+      matchType: 'New Email (Matched)',
+      matchReason: 'No sender or thread match',
+      isBounce,
+      mentionsDomain: false,
+      outreachDeltaMs: Number.MAX_SAFE_INTEGER,
+    };
+  }
+
+  let score = 0;
+  const reasons: string[] = [];
+
+  if (sameThread) {
+    score += 60;
+    reasons.push('same thread');
+  }
+  if (replyHeaderMatch) {
+    score += 35;
+    reasons.push('reply header');
+  }
+  if (bounceForSite) {
+    score += 95;
+    reasons.push('bounce for contacted email');
+  } else if (exactPrimaryMatch) {
+    score += 100;
+    reasons.push('contact email match');
+  } else if (exactSecondaryMatch) {
+    score += 85;
+    reasons.push('secondary email match');
+  } else if (sameSiteDomainMatch) {
+    score += 55;
+    reasons.push('website domain sender');
+  }
+
+  // Subject & content conversation signals
+  const domainStem = cleanSiteDomain.split('.')[0] || '';
+  const escapedDomain = cleanSiteDomain.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const mentionsExactDomain =
+    Boolean(cleanSiteDomain) &&
+    new RegExp(`(^|[^a-z0-9-])${escapedDomain}([^a-z0-9-]|$)`, 'i').test(
+      combinedTextLower
+    );
+  const mentionsDomainStem =
+    domainStem.length >= 5 &&
+    new RegExp(`\\b${domainStem.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(
+      combinedTextLower
+    );
+  const mentionsDomain = mentionsExactDomain || mentionsDomainStem;
+
+  if (mentionsExactDomain) {
+    score += 45;
+    reasons.push('mentions domain');
+  } else if (mentionsDomainStem) {
+    score += 25;
+    reasons.push('mentions site name');
+  }
+
+  const incomingSubjTokens = new Set(tokenizeSubject(msg.subject));
+  const outgoingSubjects = [
+    site.originalEmailSubject || '',
+    ...(site.emailHistory || [])
+      .filter((e) => e.direction === 'Outgoing')
+      .map((e) => e.subject || ''),
+  ].filter(Boolean);
+  const subjectOverlapCount = outgoingSubjects.reduce((best, subj) => {
+    const tokens = tokenizeSubject(subj);
+    const hits = tokens.filter((t) => incomingSubjTokens.has(t)).length;
+    return Math.max(best, hits);
+  }, 0);
+  if (subjectOverlapCount >= 2) {
+    score += 30;
+    reasons.push('subject match');
+  } else if (subjectOverlapCount === 1) {
+    score += 15;
+    reasons.push('partial subject match');
+  }
+
+  const outreachKeywords =
+    /\b(guest post|sponsored|editorial|article|collaboration|publishing|rates?|pricing|price|fee|cost|budget|backlink|do-?follow|paypal|payoneer|link insertion|niche edit|artículo|colaboración|tarifa|precio|enlace)\b|[$€£]\s*\d+/i;
+  const hasOutreachIntent = outreachKeywords.test(combinedTextLower);
+  if (hasOutreachIntent) {
+    score += 25;
+    reasons.push('outreach/pricing content');
+  }
+
+  const toAddrs = extractAllEmailAddresses(
+    `${msg.toHeader || ''} ${msg.deliveredToHeader || ''}`
+  );
+  const expectedSender = (site.senderAccount || senderEmail || '').toLowerCase();
+  if (expectedSender && toAddrs.includes(expectedSender)) {
+    score += 15;
+    reasons.push('addressed to outreach sender');
+  }
+
+  // Domain-only matches (different mailbox on same website domain) require conversation relevance
+  if (
+    !sameThread &&
+    !replyHeaderMatch &&
+    !exactPrimaryMatch &&
+    !exactSecondaryMatch &&
+    !bounceForSite &&
+    !(mentionsDomain || subjectOverlapCount > 0 || hasOutreachIntent)
+  ) {
+    return {
+      score: 0,
+      matchType: 'Domain Match',
+      matchReason: 'Same domain without outreach context',
+      isBounce,
+      mentionsDomain,
+      outreachDeltaMs: Number.MAX_SAFE_INTEGER,
+    };
+  }
+
+  const matchType: MessageSiteMatchScore['matchType'] = sameThread
+    ? 'Thread Reply'
+    : exactPrimaryMatch || exactSecondaryMatch || bounceForSite || replyHeaderMatch
+      ? 'New Email (Matched)'
+      : 'Domain Match';
+
+  const outreachDeltaMs =
+    outreachStartMs !== null
+      ? Math.abs(msg.timestampMs - outreachStartMs)
+      : Number.MAX_SAFE_INTEGER;
+
+  return {
+    score,
+    matchType,
+    matchReason: reasons.join(', '),
+    isBounce,
+    mentionsDomain,
+    outreachDeltaMs,
+  };
+}
+
+function gmailMessageToHistoryItem(
+  msg: GmailMessage,
+  senderEmail: string
+): ThreadHistoryMessage {
+  const from = getHeader(msg.payload?.headers, 'From');
+  const to = getHeader(msg.payload?.headers, 'To');
+  const subject = getHeader(msg.payload?.headers, 'Subject');
+  const bodyText = extractPlainBody(msg.payload) || msg.snippet || '';
+  const ts = msg.internalDate ? Number(msg.internalDate) : Date.now();
+  const fromAddr = extractEmailAddress(from).toLowerCase();
+  const lowerSender = senderEmail.trim().toLowerCase();
+  const bounce = isBounceMessage(from, subject, bodyText);
+  const isOutgoing =
+    !bounce &&
+    (!from ||
+      fromAddr === lowerSender ||
+      from.toLowerCase().includes(lowerSender));
+  return {
+    messageId: msg.id,
+    threadId: msg.threadId,
+    direction: isOutgoing ? 'Outgoing' : 'Incoming',
+    fromEmail: from,
+    toEmail: to,
+    subject,
+    bodyText,
+    receivedAtPKT: formatPKTDateTime(ts),
+    timestampMs: ts,
+  };
+}
+
+async function searchGmailMessageIds(
+  token: string,
+  query: string,
+  maxResults: number = 50
+): Promise<string[]> {
+  try {
+    const res = await fetch(
+      `${GMAIL_BASE}/messages?q=${encodeURIComponent(query)}&maxResults=${maxResults}`,
+      {
+        headers: { Authorization: `Bearer ${token}` },
+      }
+    );
+    if (!res.ok) return [];
+    const data = (await res.json()) as {
+      messages?: Array<{ id: string; threadId?: string }>;
+    };
+    return (data.messages || []).map((m) => m.id).filter(Boolean);
+  } catch {
+    return [];
+  }
 }
 
 export async function fetchThreadReplies(
@@ -352,80 +839,292 @@ export async function fetchThreadReplies(
   senderEmail: string,
   sentSites: WebsiteRow[]
 ): Promise<RawThreadReply[]> {
-  const results: RawThreadReply[] = [];
-  const lowerSender = senderEmail.toLowerCase();
+  if (sentSites.length === 0) return [];
+
+  const lowerSender = senderEmail.trim().toLowerCase();
+  const seenMessageIds = new Set<string>();
+  const fetchedThreadIds = new Set<string>();
+  const siteMessagesMap = new Map<string, Map<string, ThreadHistoryMessage>>();
+  const siteMatchMeta = new Map<
+    string,
+    Map<string, MessageSiteMatchScore['matchType']>
+  >();
+
+  const addMessageToSite = (
+    siteId: string,
+    histItem: ThreadHistoryMessage,
+    matchType: MessageSiteMatchScore['matchType']
+  ) => {
+    let msgMap = siteMessagesMap.get(siteId);
+    if (!msgMap) {
+      msgMap = new Map<string, ThreadHistoryMessage>();
+      siteMessagesMap.set(siteId, msgMap);
+    }
+    msgMap.set(histItem.messageId, histItem);
+
+    let metaMap = siteMatchMeta.get(siteId);
+    if (!metaMap) {
+      metaMap = new Map();
+      siteMatchMeta.set(siteId, metaMap);
+    }
+    metaMap.set(histItem.messageId, matchType);
+  };
+
+  // Layer 1: Check known Gmail threads (original outreach thread + any prior matched replyThreadId)
+  const threadIdsToSiteIds = new Map<string, string[]>();
+  for (const site of sentSites) {
+    for (const tid of [site.gmailThreadId, site.replyThreadId]) {
+      const cleanTid = (tid || '').trim();
+      if (!cleanTid) continue;
+      const list = threadIdsToSiteIds.get(cleanTid) || [];
+      if (!list.includes(site.id)) list.push(site.id);
+      threadIdsToSiteIds.set(cleanTid, list);
+    }
+  }
+
+  const threadEntries = Array.from(threadIdsToSiteIds.entries());
+  for (let i = 0; i < threadEntries.length; i += 6) {
+    const chunk = threadEntries.slice(i, i + 6);
+    await Promise.all(
+      chunk.map(async ([threadId, siteIds]) => {
+        try {
+          const res = await fetch(
+            `${GMAIL_BASE}/threads/${encodeURIComponent(threadId)}?format=full`,
+            {
+              headers: { Authorization: `Bearer ${token}` },
+            }
+          );
+          if (!res.ok) return;
+          fetchedThreadIds.add(threadId);
+          const threadData = (await res.json()) as {
+            id: string;
+            messages?: GmailMessage[];
+          };
+          for (const msg of threadData.messages || []) {
+            seenMessageIds.add(msg.id);
+            const histItem = gmailMessageToHistoryItem(msg, senderEmail);
+            for (const sid of siteIds) {
+              addMessageToSite(sid, histItem, 'Thread Reply');
+            }
+          }
+        } catch {
+          // Continue checking remaining threads
+        }
+      })
+    );
+  }
+
+  // Layer 2: Search Gmail inbox for newly composed emails / separate threads from contacted webmasters
+  const allContactedEmails = new Set<string>();
+  const allNonFreeDomains = new Set<string>();
 
   for (const site of sentSites) {
-    if (!site.gmailThreadId) continue;
-
-    const res = await fetch(
-      `${GMAIL_BASE}/threads/${encodeURIComponent(site.gmailThreadId)}?format=full`,
-      {
-        headers: { Authorization: `Bearer ${token}` },
+    const contacts = getSiteContactEmails(site);
+    for (const email of contacts.allEmails) {
+      allContactedEmails.add(email);
+    }
+    for (const dom of contacts.siteEmailDomains) {
+      if (!FREE_WEBMAIL_DOMAINS.has(dom)) {
+        allNonFreeDomains.add(dom);
       }
+    }
+  }
+
+  const searchQueries: string[] = [];
+  const emailList = Array.from(allContactedEmails);
+  for (let i = 0; i < emailList.length; i += 12) {
+    const slice = emailList.slice(i, i + 12);
+    const fromExpr = slice.map((e) => `from:${e}`).join(' OR ');
+    searchQueries.push(`(${fromExpr}) -from:${lowerSender} -in:drafts`);
+  }
+
+  const domainList = Array.from(allNonFreeDomains);
+  for (let i = 0; i < domainList.length; i += 12) {
+    const slice = domainList.slice(i, i + 12);
+    const fromDomExpr = slice.map((d) => `from:@${d}`).join(' OR ');
+    searchQueries.push(
+      `(${fromDomExpr}) -from:${lowerSender} -in:drafts newer_than:60d`
     );
-    if (!res.ok) continue;
+  }
 
-    const threadData = (await res.json()) as {
-      id: string;
-      messages?: GmailMessage[];
-    };
+  searchQueries.push(`(from:mailer-daemon OR from:postmaster) newer_than:30d`);
 
-    const messages = threadData.messages || [];
-    const allMessages: ThreadHistoryMessage[] = messages.map((msg) => {
-      const from = getHeader(msg.payload?.headers, 'From');
-      const to = getHeader(msg.payload?.headers, 'To');
-      const subject = getHeader(msg.payload?.headers, 'Subject');
-      const bodyText = extractPlainBody(msg.payload) || msg.snippet || '';
-      const ts = msg.internalDate ? Number(msg.internalDate) : Date.now();
-      const isOutgoing = !from || from.toLowerCase().includes(lowerSender);
-      return {
-        messageId: msg.id,
-        direction: isOutgoing ? 'Outgoing' : 'Incoming',
-        fromEmail: from,
-        toEmail: to,
-        subject,
-        bodyText,
-        receivedAtPKT: formatPKTDateTime(ts),
-        timestampMs: ts,
-      };
-    });
+  const candidateMsgIdsSet = new Set<string>();
+  for (let i = 0; i < searchQueries.length; i += 4) {
+    const batchQueries = searchQueries.slice(i, i + 4);
+    const idLists = await Promise.all(
+      batchQueries.map((q) => searchGmailMessageIds(token, q, 50))
+    );
+    for (const ids of idLists) {
+      for (const id of ids) {
+        if (!seenMessageIds.has(id)) {
+          candidateMsgIdsSet.add(id);
+        }
+      }
+    }
+  }
 
-    // Find latest message NOT sent by our own account
-    const incoming = [...messages].reverse().find((msg) => {
-      const from = getHeader(msg.payload?.headers, 'From').toLowerCase();
-      return from && !from.includes(lowerSender);
-    });
+  const candidateMsgIds = Array.from(candidateMsgIdsSet);
+  const newlyMatchedThreads = new Map<string, string>(); // threadId -> siteId
 
-    if (!incoming) continue;
+  for (let i = 0; i < candidateMsgIds.length; i += 6) {
+    const chunk = candidateMsgIds.slice(i, i + 6);
+    await Promise.all(
+      chunk.map(async (msgId) => {
+        if (seenMessageIds.has(msgId)) return;
+        try {
+          const res = await fetch(
+            `${GMAIL_BASE}/messages/${encodeURIComponent(msgId)}?format=full`,
+            {
+              headers: { Authorization: `Bearer ${token}` },
+            }
+          );
+          if (!res.ok) return;
+          const msg = (await res.json()) as GmailMessage;
+          seenMessageIds.add(msg.id);
 
-    const from = getHeader(incoming.payload?.headers, 'From');
-    const subject = getHeader(incoming.payload?.headers, 'Subject');
-    const bodyText = extractPlainBody(incoming.payload) || incoming.snippet || '';
-    const ts = incoming.internalDate ? Number(incoming.internalDate) : Date.now();
+          const headers = msg.payload?.headers;
+          const fromHeader = getHeader(headers, 'From');
+          const replyToHeader = getHeader(headers, 'Reply-To');
+          const toHeader = getHeader(headers, 'To');
+          const deliveredToHeader = getHeader(headers, 'Delivered-To');
+          const subject = getHeader(headers, 'Subject');
+          const inReplyTo = getHeader(headers, 'In-Reply-To');
+          const references = getHeader(headers, 'References');
+          const bodyText = extractPlainBody(msg.payload) || msg.snippet || '';
+          const ts = msg.internalDate ? Number(msg.internalDate) : Date.now();
+
+          const candidate: IncomingMessageCandidate = {
+            messageId: msg.id,
+            threadId: msg.threadId,
+            fromHeader,
+            replyToHeader,
+            toHeader,
+            deliveredToHeader,
+            subject,
+            bodyText,
+            timestampMs: ts,
+            inReplyTo,
+            references,
+          };
+
+          let bestSite: WebsiteRow | null = null;
+          let bestEval: MessageSiteMatchScore | null = null;
+
+          for (const site of sentSites) {
+            const evalRes = scoreIncomingMessageForSite(
+              candidate,
+              site,
+              senderEmail
+            );
+            if (evalRes.score <= 0) continue;
+            if (
+              !bestEval ||
+              evalRes.score > bestEval.score ||
+              (evalRes.score === bestEval.score &&
+                evalRes.mentionsDomain &&
+                !bestEval.mentionsDomain) ||
+              (evalRes.score === bestEval.score &&
+                evalRes.mentionsDomain === bestEval.mentionsDomain &&
+                evalRes.outreachDeltaMs < bestEval.outreachDeltaMs)
+            ) {
+              bestSite = site;
+              bestEval = evalRes;
+            }
+          }
+
+          if (!bestSite || !bestEval) return;
+
+          const histItem = gmailMessageToHistoryItem(msg, senderEmail);
+          if (histItem.direction !== 'Incoming') return;
+
+          addMessageToSite(bestSite.id, histItem, bestEval.matchType);
+          if (msg.threadId && !fetchedThreadIds.has(msg.threadId)) {
+            newlyMatchedThreads.set(msg.threadId, bestSite.id);
+          }
+        } catch {
+          // Continue checking remaining candidate messages
+        }
+      })
+    );
+  }
+
+  // Fetch full threads for any newly matched standalone emails so full sub-conversations are preserved
+  const newThreadEntries = Array.from(newlyMatchedThreads.entries());
+  for (let i = 0; i < newThreadEntries.length; i += 6) {
+    const chunk = newThreadEntries.slice(i, i + 6);
+    await Promise.all(
+      chunk.map(async ([threadId, siteId]) => {
+        if (fetchedThreadIds.has(threadId)) return;
+        try {
+          const res = await fetch(
+            `${GMAIL_BASE}/threads/${encodeURIComponent(threadId)}?format=full`,
+            {
+              headers: { Authorization: `Bearer ${token}` },
+            }
+          );
+          if (!res.ok) return;
+          fetchedThreadIds.add(threadId);
+          const threadData = (await res.json()) as {
+            id: string;
+            messages?: GmailMessage[];
+          };
+          for (const msg of threadData.messages || []) {
+            seenMessageIds.add(msg.id);
+            const histItem = gmailMessageToHistoryItem(msg, senderEmail);
+            addMessageToSite(siteId, histItem, 'New Email (Matched)');
+          }
+        } catch {
+          // Non-blocking
+        }
+      })
+    );
+  }
+
+  // Layer 3: Consolidate one clean RawThreadReply per site with complete chronological history
+  const results: RawThreadReply[] = [];
+  for (const site of sentSites) {
+    const msgMap = siteMessagesMap.get(site.id);
+    if (!msgMap || msgMap.size === 0) continue;
+
+    const allMessages = Array.from(msgMap.values()).sort(
+      (a, b) => a.timestampMs - b.timestampMs
+    );
+
+    const incomingMessages = allMessages.filter(
+      (m) => m.direction === 'Incoming'
+    );
+    if (incomingMessages.length === 0) continue;
+
+    const nonBounceIncoming = incomingMessages.filter(
+      (m) => !isBounceMessage(m.fromEmail, m.subject, m.bodyText)
+    );
+    const latestIncoming =
+      nonBounceIncoming[nonBounceIncoming.length - 1] ||
+      incomingMessages[incomingMessages.length - 1];
+
+    const detectedType =
+      latestIncoming.threadId && latestIncoming.threadId === site.gmailThreadId
+        ? 'Thread Reply'
+        : siteMatchMeta.get(site.id)?.get(latestIncoming.messageId) ||
+          'New Email (Matched)';
 
     results.push({
       siteId: site.id,
       domainName: site.domainName,
-      fromEmail: from,
-      subject,
-      snippet: incoming.snippet || bodyText.slice(0, 140),
-      bodyText,
-      threadId: threadData.id,
-      messageId: incoming.id,
-      receivedAtPKT: formatPKTDateTime(ts),
+      fromEmail: latestIncoming.fromEmail,
+      subject: latestIncoming.subject,
+      snippet: latestIncoming.bodyText.slice(0, 140),
+      bodyText: latestIncoming.bodyText,
+      threadId: latestIncoming.threadId || site.gmailThreadId,
+      messageId: latestIncoming.messageId,
+      receivedAtPKT: latestIncoming.receivedAtPKT,
+      matchType: detectedType,
       allMessages,
     });
   }
 
   return results;
-}
-
-function extractEmailAddress(headerVal: string): string {
-  const match = (headerVal || '').match(/<([^>\s]+@[^>\s]+)>/);
-  if (match) return match[1].trim();
-  const bare = (headerVal || '').match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/);
-  return bare ? bare[0].trim() : '';
 }
 
 export interface ThreadReplyInspection {
@@ -444,20 +1143,23 @@ export interface ThreadReplyInspection {
 export async function inspectGmailThreadForReply(
   token: string,
   threadId: string,
-  senderEmail: string
+  senderEmail: string,
+  fallbackThreadId?: string
 ): Promise<ThreadReplyInspection> {
   const cleanThreadId = (threadId || '').trim();
-  if (!cleanThreadId) {
+  const cleanFallbackId = (fallbackThreadId || '').trim();
+  if (!cleanThreadId && !cleanFallbackId) {
     return {
       found: false,
       error: 'Original Gmail thread ID is missing. Manual review required.',
     };
   }
 
+  const primaryThreadToInspect = cleanThreadId || cleanFallbackId;
   let res: Response;
   try {
     res = await fetch(
-      `${GMAIL_BASE}/threads/${encodeURIComponent(cleanThreadId)}?format=full`,
+      `${GMAIL_BASE}/threads/${encodeURIComponent(primaryThreadToInspect)}?format=full`,
       {
         headers: { Authorization: `Bearer ${token}` },
       }
@@ -482,7 +1184,7 @@ export async function inspectGmailThreadForReply(
     }
     return {
       found: false,
-      error: `Original Gmail thread (${cleanThreadId}) could not be verified (${res.status}). Manual review required.`,
+      error: `Original Gmail thread (${primaryThreadToInspect}) could not be verified (${res.status}). Manual review required.`,
     };
   }
 
@@ -494,7 +1196,7 @@ export async function inspectGmailThreadForReply(
   if (messages.length === 0) {
     return {
       found: false,
-      error: `Original Gmail thread (${cleanThreadId}) has no messages. Manual review required.`,
+      error: `Original Gmail thread (${primaryThreadToInspect}) has no messages. Manual review required.`,
     };
   }
 
@@ -551,6 +1253,29 @@ export async function inspectGmailThreadForReply(
       return !from || from.includes(lowerSender);
     })
     .map((msg) => extractPlainBody(msg.payload) || msg.snippet || '');
+
+  // Also collect sentBodies from the original outreach thread if publisher replied via a new thread
+  if (cleanFallbackId && cleanFallbackId !== primaryThreadToInspect) {
+    try {
+      const fbRes = await fetch(
+        `${GMAIL_BASE}/threads/${encodeURIComponent(cleanFallbackId)}?format=full`,
+        {
+          headers: { Authorization: `Bearer ${token}` },
+        }
+      );
+      if (fbRes.ok) {
+        const fbData = (await fbRes.json()) as { messages?: GmailMessage[] };
+        for (const msg of fbData.messages || []) {
+          const from = getHeader(msg.payload?.headers, 'From').toLowerCase();
+          if (!from || from.includes(lowerSender)) {
+            sentBodies.push(extractPlainBody(msg.payload) || msg.snippet || '');
+          }
+        }
+      }
+    } catch {
+      // Non-blocking fallback check
+    }
+  }
 
   return {
     found: true,

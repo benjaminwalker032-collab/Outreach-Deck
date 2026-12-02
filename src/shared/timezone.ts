@@ -45,6 +45,24 @@ export function extractPKTDateFromStamp(stamp: string): string {
   return match ? match[1] : '';
 }
 
+export function parsePKTDateTimeToMs(stamp: string): number | null {
+  if (!stamp) return null;
+  const fullMatch = stamp
+    .trim()
+    .match(/^(\d{4}-\d{2}-\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?/);
+  if (fullMatch) {
+    const [, datePart, hh, mm, ss = '00'] = fullMatch;
+    const ms = Date.parse(`${datePart}T${hh}:${mm}:${ss}+05:00`);
+    return Number.isNaN(ms) ? null : ms;
+  }
+  const dateOnly = extractPKTDateFromStamp(stamp);
+  if (dateOnly) {
+    const ms = Date.parse(`${dateOnly}T00:00:00+05:00`);
+    return Number.isNaN(ms) ? null : ms;
+  }
+  return null;
+}
+
 export function addDaysPKT(dateStr: string, days: number): string {
   const clean = extractPKTDateFromStamp(dateStr);
   if (!clean) return '';

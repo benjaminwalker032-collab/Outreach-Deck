@@ -31,6 +31,7 @@ import {
   type SpreadsheetMetadata,
 } from './services/googleSheets.ts';
 import {
+  extractEmailAddress,
   fetchThreadReplies,
   findOutreachDraft,
   getGmailProfile,
@@ -2020,18 +2021,25 @@ export default function App() {
     try {
       let outgoingSubject = draft.subject;
       let outgoingToEmail = draft.toEmail;
-      let outgoingThreadId = draft.threadId || targetSite?.gmailThreadId || undefined;
+      let outgoingThreadId =
+        draft.threadId || targetSite?.replyThreadId || targetSite?.gmailThreadId || undefined;
       let inReplyTo: string | undefined;
       let references: string | undefined;
       let threadOriginalSubject: string | undefined;
 
-      // Part 3: Always send negotiation messages as replies within the original Gmail thread
+      // Part 3: Always send negotiation messages as replies within the active/original Gmail thread
       if (draft.isNegotiation) {
-        const threadToInspect = (outgoingThreadId || '').trim();
+        const threadToInspect = (
+          targetSite?.replyThreadId ||
+          outgoingThreadId ||
+          targetSite?.gmailThreadId ||
+          ''
+        ).trim();
         const threadCheck = await inspectGmailThreadForReply(
           token,
           threadToInspect,
-          senderEmail
+          senderEmail,
+          targetSite?.gmailThreadId
         );
 
         if (!threadCheck.found || !threadCheck.threadId) {
@@ -2169,12 +2177,18 @@ export default function App() {
           const nextHistory = mergeEmailHistory(s.emailHistory, [sentHistoryEntry]);
 
           if (draft.isNegotiation) {
+            const preservedGmailThreadId = s.gmailThreadId || res.threadId || '';
+            const nextReplyThreadId =
+              res.threadId && res.threadId !== preservedGmailThreadId
+                ? res.threadId
+                : s.replyThreadId;
             if (negStage === 4) {
               const confirmedPrice =
                 draft.dealPrice || draft.negotiationOffer || s.finalPrice || '';
               const nextSite: WebsiteRow = {
                 ...s,
-                gmailThreadId: res.threadId || s.gmailThreadId,
+                gmailThreadId: preservedGmailThreadId,
+                replyThreadId: nextReplyThreadId,
                 originalEmailSubject: threadOriginalSubject || s.originalEmailSubject,
                 finalPrice: confirmedPrice,
                 negotiationStage: 'Deal Confirmed',
@@ -2193,7 +2207,8 @@ export default function App() {
             if (negStage === 3) {
               return {
                 ...s,
-                gmailThreadId: res.threadId || s.gmailThreadId,
+                gmailThreadId: preservedGmailThreadId,
+                replyThreadId: nextReplyThreadId,
                 originalEmailSubject: threadOriginalSubject || s.originalEmailSubject,
                 negotiationStage: 'Stage 3 — Best Rate Requested' as const,
                 negotiationStage3SentAtPKT: nowPKT,
@@ -2207,7 +2222,8 @@ export default function App() {
             if (negStage === 2) {
               return {
                 ...s,
-                gmailThreadId: res.threadId || s.gmailThreadId,
+                gmailThreadId: preservedGmailThreadId,
+                replyThreadId: nextReplyThreadId,
                 originalEmailSubject: threadOriginalSubject || s.originalEmailSubject,
                 negotiationStage: 'Stage 2 — Offer Sent (35%)' as const,
                 negotiationStage2Offer:
@@ -2222,7 +2238,8 @@ export default function App() {
             }
             return {
               ...s,
-              gmailThreadId: res.threadId || s.gmailThreadId,
+              gmailThreadId: preservedGmailThreadId,
+              replyThreadId: nextReplyThreadId,
               originalEmailSubject: threadOriginalSubject || s.originalEmailSubject,
               negotiationStage: 'Stage 1 — Offer Sent (20%)' as const,
               negotiationOffer: draft.negotiationOffer || s.negotiationOffer || '',
@@ -2597,7 +2614,7 @@ export default function App() {
       isNegotiation: true,
       negotiationStage: 1,
       negotiationOffer: offer.formattedOffer,
-      threadId: site.gmailThreadId || undefined,
+      threadId: site.replyThreadId || site.gmailThreadId || undefined,
       approvalStatus: 'Pending Approval',
       createdAtPKT: formatPKTDateTime(new Date()),
     };
@@ -2608,7 +2625,7 @@ export default function App() {
       showToast(`${site.domainName} has opted out of outreach.`, 'error');
       return;
     }
-    if (!site.gmailThreadId) {
+    if (!site.gmailThreadId && !site.replyThreadId) {
       showToast(
         `${site.domainName}: Original Gmail thread not found — manual review required.`,
         'error'
@@ -2665,7 +2682,7 @@ export default function App() {
       );
       return null;
     }
-    if (!site.gmailThreadId) {
+    if (!site.gmailThreadId && !site.replyThreadId) {
       showToast(
         `Cannot send Stage 1 to ${site.domainName}: original Gmail thread ID is missing (manual review required).`,
         'error'
@@ -2742,7 +2759,7 @@ export default function App() {
       if (s.optedOut) return false;
       if (s.negotiationStage && s.negotiationStage !== 'None') return false;
       if (!s.quotedPrice.trim()) return false;
-      if (!s.gmailThreadId) return false;
+      if (!s.gmailThreadId && !s.replyThreadId) return false;
       if (!calculateStage1Offer(s.quotedPrice).valid) return false;
       if (!isValidOutreachEmail(s.contactEmail).valid) return false;
       if (hasExistingStage1Negotiation(s, draftsRef.current)) return false;
@@ -2858,7 +2875,7 @@ export default function App() {
       isNegotiation: true,
       negotiationStage: 2,
       negotiationOffer: offer.formattedOffer,
-      threadId: site.gmailThreadId || undefined,
+      threadId: site.replyThreadId || site.gmailThreadId || undefined,
       approvalStatus: 'Pending Approval',
       createdAtPKT: formatPKTDateTime(new Date()),
     };
@@ -2880,7 +2897,7 @@ export default function App() {
       );
       return null;
     }
-    if (!site.gmailThreadId) {
+    if (!site.gmailThreadId && !site.replyThreadId) {
       showToast(
         `Cannot send Stage 2 to ${site.domainName}: original Gmail thread ID is missing (manual review required).`,
         'error'
@@ -3037,7 +3054,7 @@ export default function App() {
       if (s.optedOut) return false;
       if (!isStage2EligibleStage(s)) return false;
       if (!s.quotedPrice.trim()) return false;
-      if (!s.gmailThreadId) return false;
+      if (!s.gmailThreadId && !s.replyThreadId) return false;
       if (!calculateStage2Offer(s.quotedPrice).valid) return false;
       if (!isValidOutreachEmail(s.contactEmail).valid) return false;
       if (hasExistingStage2Negotiation(s, draftsRef.current)) return false;
@@ -3150,7 +3167,7 @@ export default function App() {
       isNegotiation: true,
       negotiationStage: 3,
       negotiationOffer: 'Best Discounted Rate',
-      threadId: site.gmailThreadId || undefined,
+      threadId: site.replyThreadId || site.gmailThreadId || undefined,
       approvalStatus: 'Pending Approval',
       createdAtPKT: formatPKTDateTime(new Date()),
     };
@@ -3164,7 +3181,7 @@ export default function App() {
       );
       return null;
     }
-    if (!site.gmailThreadId) {
+    if (!site.gmailThreadId && !site.replyThreadId) {
       showToast(
         `Cannot send Stage 3 to ${site.domainName}: original Gmail thread ID is missing (manual review required).`,
         'error'
@@ -3307,7 +3324,7 @@ export default function App() {
     const candidates = sitesRef.current.filter((s) => {
       if (s.optedOut) return false;
       if (!isStage3EligibleStage(s)) return false;
-      if (!s.gmailThreadId) return false;
+      if (!s.gmailThreadId && !s.replyThreadId) return false;
       if (!isValidOutreachEmail(s.contactEmail).valid) return false;
       if (hasExistingStage3Negotiation(s, draftsRef.current)) return false;
       return true;
@@ -3402,7 +3419,7 @@ export default function App() {
       negotiationStage: 4,
       negotiationOffer: cleanPrice,
       dealPrice: cleanPrice,
-      threadId: site.gmailThreadId || undefined,
+      threadId: site.replyThreadId || site.gmailThreadId || undefined,
       approvalStatus: 'Pending Approval',
       createdAtPKT: formatPKTDateTime(new Date()),
     };
@@ -3434,7 +3451,7 @@ export default function App() {
       );
       return;
     }
-    if (!site.gmailThreadId) {
+    if (!site.gmailThreadId && !site.replyThreadId) {
       showToast(
         `Cannot send Deal Confirmation to ${site.domainName}: original Gmail thread ID missing (manual review required).`,
         'error'
@@ -3511,7 +3528,7 @@ export default function App() {
       );
       return;
     }
-    if (!site.gmailThreadId) {
+    if (!site.gmailThreadId && !site.replyThreadId) {
       showToast(
         `Cannot send Deal Confirmation to ${site.domainName}: original Gmail thread ID missing (manual review required).`,
         'error'
@@ -3649,11 +3666,33 @@ export default function App() {
       return;
     }
 
-    const sentSites = sites.filter((s) => s.emailStatus === 'Sent' && s.gmailThreadId);
+    const sentSites = sites.filter(
+      (s) => s.emailStatus === 'Sent' || Boolean(s.gmailThreadId)
+    );
     if (sentSites.length === 0) {
-      showToast('No sent Gmail threads to check yet.');
+      showToast('No sent emails or Gmail threads to check yet.');
       return;
     }
+
+    const appendMatchedSecondaryEmail = (
+      site: WebsiteRow,
+      rawFromEmail: string,
+      isBounceMsg: boolean
+    ): string => {
+      if (isBounceMsg) return site.secondaryEmails || '';
+      const addr = extractEmailAddress(rawFromEmail).trim().toLowerCase();
+      if (!addr || !isValidOutreachEmail(addr).valid) {
+        return site.secondaryEmails || '';
+      }
+      const primary = extractEmailAddress(site.contactEmail).trim().toLowerCase();
+      if (addr === primary) return site.secondaryEmails || '';
+      const existing = (site.secondaryEmails || '')
+        .split(/[,;\n]+/)
+        .map((x) => extractEmailAddress(x).trim().toLowerCase())
+        .filter(Boolean);
+      if (existing.includes(addr)) return site.secondaryEmails || '';
+      return [...existing, addr].join(', ');
+    };
 
     setIsSyncingReplies(true);
     try {
@@ -3680,12 +3719,13 @@ export default function App() {
 
         if (isAlreadyProcessedMessage) {
           if (
-            raw.allMessages &&
-            raw.allMessages.length > 0 &&
-            (!targetSite?.emailHistory ||
-              targetSite.emailHistory.length < raw.allMessages.length)
+            (raw.allMessages &&
+              raw.allMessages.length > 0 &&
+              (!targetSite?.emailHistory ||
+                targetSite.emailHistory.length < raw.allMessages.length)) ||
+            (raw.threadId && raw.threadId !== targetSite?.replyThreadId)
           ) {
-            const threadEntries: EmailHistoryEntry[] = raw.allMessages.map((m) => ({
+            const threadEntries: EmailHistoryEntry[] = (raw.allMessages || []).map((m) => ({
               id: m.messageId,
               direction: m.direction,
               stageLabel: detectStageLabelFromEmail(m.direction, m.bodyText, m.subject),
@@ -3694,9 +3734,9 @@ export default function App() {
               subject: m.subject,
               body: m.bodyText,
               timestampPKT: m.receivedAtPKT,
-              threadId: raw.threadId,
+              threadId: m.threadId || raw.threadId,
             }));
-            const incomingTextEntries = raw.allMessages
+            const incomingTextEntries = (raw.allMessages || [])
               .filter((m) => m.direction === 'Incoming')
               .map(
                 (m) =>
@@ -3713,21 +3753,33 @@ export default function App() {
                   nextResponses.push(respText);
                 }
               }
-              return {
+              const updatedRow: WebsiteRow = {
                 ...s,
+                replyThreadId: raw.threadId || s.replyThreadId,
+                secondaryEmails: appendMatchedSecondaryEmail(
+                  s,
+                  raw.fromEmail,
+                  s.replyStatus === 'Bounced'
+                ),
                 originalEmailSubject:
                   s.originalEmailSubject || firstOutgoing?.subject || raw.subject || undefined,
                 initialEmailBody: s.initialEmailBody || firstOutgoing?.body || '',
                 emailHistory: mergedHistory,
                 publisherResponsesHistory: nextResponses,
-                dealStatus: computeDealStatus(s),
+              };
+              return {
+                ...updatedRow,
+                dealStatus: computeDealStatus(updatedRow),
               };
             });
           }
 
           const prevItem = existingRepliesByMsgId.get(raw.messageId);
           if (prevItem) {
-            classifiedItems.push(prevItem);
+            classifiedItems.push({
+              ...prevItem,
+              matchType: prevItem.matchType || raw.matchType,
+            });
           } else {
             const offerCheck = calculateStage1Offer(targetSite?.quotedPrice || '');
             classifiedItems.push({
@@ -4188,62 +4240,72 @@ export default function App() {
         }
 
         // Backfill complete email thread history (all outgoing + incoming full email bodies)
-        if (raw.allMessages && raw.allMessages.length > 0) {
-          const threadEntries: EmailHistoryEntry[] = raw.allMessages.map((m) => ({
-            id: m.messageId,
-            direction: m.direction,
-            stageLabel: detectStageLabelFromEmail(m.direction, m.bodyText, m.subject),
-            fromEmail: m.fromEmail,
-            toEmail: m.toEmail,
-            subject: m.subject,
-            body: m.bodyText,
-            timestampPKT: m.receivedAtPKT,
-            threadId: raw.threadId,
-            extractedPrice:
-              m.messageId === raw.messageId && extractedPrice
-                ? extractedPrice
-                : undefined,
-          }));
+        const threadEntries: EmailHistoryEntry[] = (raw.allMessages || []).map((m) => ({
+          id: m.messageId,
+          direction: m.direction,
+          stageLabel: detectStageLabelFromEmail(m.direction, m.bodyText, m.subject),
+          fromEmail: m.fromEmail,
+          toEmail: m.toEmail,
+          subject: m.subject,
+          body: m.bodyText,
+          timestampPKT: m.receivedAtPKT,
+          threadId: m.threadId || raw.threadId,
+          extractedPrice:
+            m.messageId === raw.messageId && extractedPrice
+              ? extractedPrice
+              : undefined,
+        }));
 
-          const incomingTextEntries = raw.allMessages
-            .filter((m) => m.direction === 'Incoming')
-            .map(
-              (m) =>
-                `[${m.receivedAtPKT}] From: ${m.fromEmail} | Subject: ${m.subject}\n${m.bodyText}`
-            );
+        const incomingTextEntries = (raw.allMessages || [])
+          .filter((m) => m.direction === 'Incoming')
+          .map(
+            (m) =>
+              `[${m.receivedAtPKT}] From: ${m.fromEmail} | Subject: ${m.subject}\n${m.bodyText}`
+          );
 
-          nextSites = nextSites.map((s) => {
-            if (s.id !== raw.siteId) return s;
-            const mergedHistory = mergeEmailHistory(s.emailHistory, threadEntries);
-            const firstOutgoing = threadEntries.find(
-              (e) => e.direction === 'Outgoing'
-            );
-            const prevResp = s.publisherResponsesHistory || [];
-            const nextResponses = [...prevResp];
-            for (const respText of incomingTextEntries) {
-              if (!nextResponses.some((x) => x.trim() === respText.trim())) {
-                nextResponses.push(respText);
-              }
+        nextSites = nextSites.map((s) => {
+          if (s.id !== raw.siteId) return s;
+          const mergedHistory =
+            threadEntries.length > 0
+              ? mergeEmailHistory(s.emailHistory, threadEntries)
+              : s.emailHistory;
+          const firstOutgoing = threadEntries.find(
+            (e) => e.direction === 'Outgoing'
+          );
+          const prevResp = s.publisherResponsesHistory || [];
+          const nextResponses = [...prevResp];
+          for (const respText of incomingTextEntries) {
+            if (!nextResponses.some((x) => x.trim() === respText.trim())) {
+              nextResponses.push(respText);
             }
-            const prevCounters = s.publisherCounteroffersHistory || [];
-            const nextCounters =
-              extractedPrice &&
-              !prevCounters.includes(extractedPrice)
-                ? [...prevCounters, extractedPrice]
-                : prevCounters;
+          }
+          const prevCounters = s.publisherCounteroffersHistory || [];
+          const nextCounters =
+            extractedPrice && !prevCounters.includes(extractedPrice)
+              ? [...prevCounters, extractedPrice]
+              : prevCounters;
 
-            return {
-              ...s,
-              originalEmailSubject:
-                s.originalEmailSubject || firstOutgoing?.subject || raw.subject || undefined,
-              initialEmailBody: s.initialEmailBody || firstOutgoing?.body || '',
-              emailHistory: mergedHistory,
-              publisherResponsesHistory: nextResponses,
-              publisherCounteroffersHistory: nextCounters,
-              dealStatus: computeDealStatus(s),
-            };
-          });
-        }
+          const updatedSite: WebsiteRow = {
+            ...s,
+            replyThreadId: raw.threadId || s.replyThreadId,
+            secondaryEmails: appendMatchedSecondaryEmail(
+              s,
+              raw.fromEmail,
+              classification === 'Bounced'
+            ),
+            originalEmailSubject:
+              s.originalEmailSubject || firstOutgoing?.subject || raw.subject || undefined,
+            initialEmailBody: s.initialEmailBody || firstOutgoing?.body || '',
+            emailHistory: mergedHistory,
+            publisherResponsesHistory: nextResponses,
+            publisherCounteroffersHistory: nextCounters,
+          };
+
+          return {
+            ...updatedSite,
+            dealStatus: computeDealStatus(updatedSite),
+          };
+        });
       }
 
       // Check bounce rate threshold (> 5%)
@@ -4280,7 +4342,7 @@ export default function App() {
             (!s.negotiationStage || s.negotiationStage === 'None') &&
             s.replyStatus === 'Replied — Price Quoted' &&
             Boolean(s.quotedPrice.trim()) &&
-            Boolean(s.gmailThreadId) &&
+            Boolean(s.gmailThreadId || s.replyThreadId) &&
             calculateStage1Offer(s.quotedPrice).valid &&
             isValidOutreachEmail(s.contactEmail).valid &&
             !hasExistingStage1Negotiation(s, draftsRef.current)
@@ -4310,7 +4372,7 @@ export default function App() {
             s.negotiationStage !== 'Awaiting Final Approval' &&
             s.negotiationStage !== 'Deal Confirmed' &&
             Boolean(s.quotedPrice.trim()) &&
-            Boolean(s.gmailThreadId) &&
+            Boolean(s.gmailThreadId || s.replyThreadId) &&
             calculateStage2Offer(s.quotedPrice).valid &&
             isValidOutreachEmail(s.contactEmail).valid &&
             !hasExistingStage2Negotiation(s, draftsRef.current)
@@ -4339,7 +4401,7 @@ export default function App() {
             s.negotiationStage !== 'Accepted' &&
             s.negotiationStage !== 'Awaiting Final Approval' &&
             s.negotiationStage !== 'Deal Confirmed' &&
-            Boolean(s.gmailThreadId) &&
+            Boolean(s.gmailThreadId || s.replyThreadId) &&
             isValidOutreachEmail(s.contactEmail).valid &&
             !hasExistingStage3Negotiation(s, draftsRef.current)
         );
@@ -4366,7 +4428,7 @@ export default function App() {
             s.negotiationStage === 'Awaiting Final Approval' &&
             s.negotiationOutcome === 'Accepted' &&
             Boolean(s.finalPrice) &&
-            Boolean(s.gmailThreadId) &&
+            Boolean(s.gmailThreadId || s.replyThreadId) &&
             isValidOutreachEmail(s.contactEmail).valid &&
             !hasExistingDealConfirmation(s, draftsRef.current)
         );
@@ -4436,7 +4498,7 @@ export default function App() {
       body: text.body,
       isFollowUp: true,
       followUpNumber,
-      threadId: site.gmailThreadId,
+      threadId: site.replyThreadId || site.gmailThreadId || undefined,
       approvalStatus: 'Pending Approval',
       createdAtPKT: formatPKTDateTime(new Date()),
     };

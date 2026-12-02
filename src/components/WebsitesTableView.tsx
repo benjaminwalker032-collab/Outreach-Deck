@@ -1271,7 +1271,12 @@ export const WebsitesTableView: React.FC<WebsitesTableViewProps> = ({
                   Email &amp; Negotiation History — {historySite.domainName}
                 </h3>
                 <p className="mt-0.5 font-mono-tabular text-xs text-slate-500">
-                  {historySite.contactEmail} · Thread ID: {historySite.gmailThreadId || 'N/A'}
+                  {historySite.contactEmail} · Thread ID: {historySite.gmailThreadId || historySite.replyThreadId || 'N/A'}
+                  {historySite.replyThreadId &&
+                  historySite.gmailThreadId &&
+                  historySite.replyThreadId !== historySite.gmailThreadId
+                    ? ` · Reply Thread: ${historySite.replyThreadId}`
+                    : ''}
                   {historySite.originalEmailSubject
                     ? ` · Subject: ${historySite.originalEmailSubject}`
                     : ''}

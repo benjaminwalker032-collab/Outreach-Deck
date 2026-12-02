@@ -152,7 +152,7 @@ export const InboxRepliesView: React.FC<InboxRepliesViewProps> = ({
         ({ site }) =>
           (!site.negotiationStage || site.negotiationStage === 'None') &&
           !site.optedOut &&
-          Boolean(site.gmailThreadId) &&
+          Boolean(site.gmailThreadId || site.replyThreadId) &&
           calculateStage1Offer(site.quotedPrice).valid &&
           isValidOutreachEmail(site.contactEmail).valid
       ).length,
@@ -168,7 +168,7 @@ export const InboxRepliesView: React.FC<InboxRepliesViewProps> = ({
             site.negotiationStage === 'Counteroffer Received' ||
             site.negotiationStage === 'Stage 1 — Response Received') &&
           !site.optedOut &&
-          Boolean(site.gmailThreadId) &&
+          Boolean(site.gmailThreadId || site.replyThreadId) &&
           calculateStage2Offer(site.quotedPrice).valid &&
           isValidOutreachEmail(site.contactEmail).valid
       ).length,
@@ -189,7 +189,7 @@ export const InboxRepliesView: React.FC<InboxRepliesViewProps> = ({
               (site.negotiationStage === 'Awaiting Publisher Response' ||
                 site.negotiationStage === 'Counteroffer Received'))) &&
           !site.optedOut &&
-          Boolean(site.gmailThreadId) &&
+          Boolean(site.gmailThreadId || site.replyThreadId) &&
           isValidOutreachEmail(site.contactEmail).valid
       ).length,
     [negotiationQueue]
@@ -392,6 +392,11 @@ export const InboxRepliesView: React.FC<InboxRepliesViewProps> = ({
                       >
                         {r.classification}
                       </span>
+                      {r.matchType && r.matchType !== 'Thread Reply' && (
+                        <span className="rounded bg-blue-50 px-2 py-0.5 text-[10px] font-medium text-blue-700">
+                          {r.matchType}
+                        </span>
+                      )}
                     </div>
                     <span className="font-mono-tabular text-xs text-slate-500">
                       {r.receivedAtPKT}
@@ -564,7 +569,7 @@ export const InboxRepliesView: React.FC<InboxRepliesViewProps> = ({
                         : null;
 
                       const validEmail = isValidOutreachEmail(site.contactEmail).valid;
-                      const hasThread = Boolean(site.gmailThreadId);
+                      const hasThread = Boolean(site.gmailThreadId || site.replyThreadId);
 
                       const canSendStage1 =
                         !site.optedOut &&
@@ -1004,7 +1009,12 @@ export const InboxRepliesView: React.FC<InboxRepliesViewProps> = ({
                   Complete Email &amp; Negotiation History — {historySite.domainName}
                 </h3>
                 <p className="mt-0.5 font-mono-tabular text-xs text-slate-500">
-                  {historySite.contactEmail} · Thread ID: {historySite.gmailThreadId || 'N/A'}
+                  {historySite.contactEmail} · Thread ID: {historySite.gmailThreadId || historySite.replyThreadId || 'N/A'}
+                  {historySite.replyThreadId &&
+                  historySite.gmailThreadId &&
+                  historySite.replyThreadId !== historySite.gmailThreadId
+                    ? ` · Reply Thread: ${historySite.replyThreadId}`
+                    : ''}
                   {historySite.originalEmailSubject
                     ? ` · Subject: ${historySite.originalEmailSubject}`
                     : ''}
