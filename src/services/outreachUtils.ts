@@ -25,23 +25,37 @@ import {
   buildStage3NegotiationEmail,
   calculateStage1Offer,
   calculateStage2Offer,
+  compareCounterofferToStage2,
   DEFAULT_PRICING_CONFIG,
   DEFAULT_STAGE_TEMPLATES,
   formatThreadReplySubject,
   parseNegotiationAmount,
   resolveWebsiteGreetingName,
 } from '../shared/negotiationUtils.ts';
+import {
+  detectUncertainOrQuestionReply,
+  evaluateCounterofferForAutoAccept,
+  parseSimplePriceNumber,
+  type NegotiationReplyDecision,
+  type ReplyCategory,
+} from '../shared/replyClassifier.ts';
 import { extractEmailAddress } from './gmailService.ts';
-import type {
-  ActivityLogEntry,
-  EmailHistoryEntry,
-  EmailHistoryStageLabel,
-  FinalReportData,
-  GmailReplyItem,
-  OriginalDataRow,
-  OutreachDraft,
-  OutreachSettings,
-  WebsiteRow,
+import {
+  isBlankOrUnavailableValue,
+  isFinalizedDealSite,
+} from './googleSheets.ts';
+import {
+  FINAL_RESULTS_HEADERS,
+  SHEET_MASTER_HEADERS,
+  type ActivityLogEntry,
+  type EmailHistoryEntry,
+  type EmailHistoryStageLabel,
+  type FinalReportData,
+  type GmailReplyItem,
+  type OriginalDataRow,
+  type OutreachDraft,
+  type OutreachSettings,
+  type WebsiteRow,
 } from '../shared/types.ts';
 
 export const DEFAULT_INITIAL_TEMPLATE = {
@@ -73,10 +87,10 @@ export const DEFAULT_SETTINGS: OutreachSettings = {
   minDelayMinutes: 2,
   maxDelayMinutes: 6,
   requireFollowUpApproval: true,
-  autoNegotiateStage1: true,
-  autoNegotiateStage2: true,
-  autoNegotiateStage3: true,
-  autoDealConfirmation: true,
+  autoNegotiateStage1: false,
+  autoNegotiateStage2: false,
+  autoNegotiateStage3: false,
+  autoDealConfirmation: false,
   maxNegotiationBudgetPercent: 60,
   stage1Percent: DEFAULT_PRICING_CONFIG.stage1Percent,
   stage2Percent: DEFAULT_PRICING_CONFIG.stage2Percent,
@@ -337,13 +351,38 @@ export function buildSuggestedInboxReplyDraft(
     reply.translatedSubjectEn || reply.subject || site?.originalEmailSubject;
   const nowPKT = formatPKTDateTime(new Date());
 
+  // Manual Review Required / Uncertain replies never auto-advance or confirm deals
+  if (reply.requiresManualReview || stage === 'Manual Review Required') {
+    const replyText = buildInterestedReplyDraftText(site, reply, settings);
+    return {
+      id: `inbox-review-${reply.siteId}-${reply.messageId}`,
+      siteId: reply.siteId,
+      domainName,
+      toEmail: replyToEmail,
+      country: site?.country || 'Global',
+      category: site?.category || 'General',
+      language: 'en',
+      subject: replyText.subject,
+      body: replyText.body,
+      isFollowUp: false,
+      followUpNumber: 0,
+      threadId,
+      replyMessageId: reply.messageId,
+      suggestionKind: 'reply',
+      approvalStatus: 'Pending Approval',
+      createdAtPKT: nowPKT,
+    };
+  }
+
   // 1. Deal Confirmation when publisher accepted Stage 1 / Stage 2 or has an agreed/counteroffer price ready
   const dealCandidatePrice = (
     site?.finalPrice ||
-    site?.negotiationStage3Rate ||
-    site?.publisherCounteroffer ||
     (site?.negotiationOutcome === 'Accepted'
-      ? site?.negotiationStage2Offer || site?.negotiationOffer || ''
+      ? site?.negotiationStage3Rate ||
+        site?.publisherCounteroffer ||
+        site?.negotiationStage2Offer ||
+        site?.negotiationOffer ||
+        ''
       : '')
   ).trim();
   const isReadyForDealConfirm =
@@ -352,9 +391,7 @@ export function buildSuggestedInboxReplyDraft(
     (stage === 'Awaiting Final Approval' ||
       stage === 'Accepted' ||
       stage === 'Deal Confirmation Queued' ||
-      site?.negotiationOutcome === 'Accepted' ||
-      (Boolean(site?.negotiationStage3SentAtPKT) &&
-        (stage === 'Counteroffer Received' || stage === 'Manual Review Required')));
+      site?.negotiationOutcome === 'Accepted');
 
   if (isReadyForDealConfirm) {
     const email = buildDealConfirmationEmail(
@@ -591,11 +628,633 @@ export function buildSuggestedInboxReplyDraft(
   };
 }
 
+export type NegotiationTransitionAction =
+  | 'queue_stage_1'
+  | 'queue_stage_2'
+  | 'queue_stage_3'
+  | 'queue_deal_confirmation'
+  | 'queue_reply_rates'
+  | 'manual_review'
+  | 'hard_declined'
+  | 'none';
+
+export interface NegotiationReplyTransitionResult {
+  action: NegotiationTransitionAction;
+  nextStage: WebsiteRow['negotiationStage'];
+  nextOutcome?: WebsiteRow['negotiationOutcome'];
+  finalPrice: string;
+  stage1Offer: string;
+  stage2Offer: string;
+  stage3Rate?: string;
+  publisherCounteroffer?: string;
+  optedOut?: boolean;
+  requiresManualReview: boolean;
+  manualReviewReason: string;
+  logMessage: string;
+  remarkNote: string;
+}
+
+export function evaluateNegotiationReplyTransition(params: {
+  respondingToStage: 0 | 1 | 2 | 3;
+  site?: WebsiteRow;
+  subject: string;
+  bodyText: string;
+  classification: ReplyCategory;
+  negotiationDecision?: NegotiationReplyDecision;
+  extractedPrice: string;
+  extractedTerms?: string;
+  receivedAtPKT: string;
+  settings: OutreachSettings;
+  modelCounterEligible?: boolean;
+  modelCounterHoldReason?: string;
+  modelRequiresManualReview?: boolean;
+  modelManualReviewReason?: string;
+  modelIsUncertain?: boolean;
+}): NegotiationReplyTransitionResult {
+  const {
+    respondingToStage,
+    site,
+    subject,
+    bodyText,
+    classification,
+    negotiationDecision,
+    extractedPrice,
+    extractedTerms = '',
+    receivedAtPKT,
+    settings,
+    modelCounterEligible,
+    modelCounterHoldReason,
+    modelRequiresManualReview,
+    modelManualReviewReason,
+    modelIsUncertain,
+  } = params;
+
+  const existingQuote = site?.quotedPrice || '';
+  const effectiveQuote =
+    respondingToStage === 0 ? extractedPrice || existingQuote : existingQuote;
+  const stage1Calc = calculateStage1Offer(effectiveQuote, settings);
+  const stage2Calc = calculateStage2Offer(effectiveQuote, settings);
+
+  const stage1Offer =
+    site?.negotiationOffer || (stage1Calc.valid ? stage1Calc.formattedOffer : '');
+  const stage2Offer =
+    site?.negotiationStage2Offer || (stage2Calc.valid ? stage2Calc.formattedOffer : '');
+
+  if (classification === 'Out-of-Office' || classification === 'Bounced') {
+    return {
+      action: 'none',
+      nextStage: site?.negotiationStage || 'None',
+      nextOutcome: site?.negotiationOutcome,
+      finalPrice: site?.finalPrice || '',
+      stage1Offer,
+      stage2Offer,
+      requiresManualReview: false,
+      manualReviewReason: '',
+      logMessage: `${classification} reply received on ${receivedAtPKT}.`,
+      remarkNote:
+        classification === 'Out-of-Office'
+          ? 'Out-of-Office auto-reply received'
+          : 'Email delivery bounced',
+    };
+  }
+
+  const counterEval = evaluateCounterofferForAutoAccept({
+    subject,
+    bodyText,
+    extractedPrice,
+    extractedTerms,
+    classification,
+    negotiationDecision,
+    knownOfferPrices: [existingQuote, stage1Offer, stage2Offer].filter(Boolean),
+  });
+  const uncertaintyCheck = detectUncertainOrQuestionReply({
+    subject,
+    bodyText,
+    extractedPrice,
+    extractedTerms,
+    classification,
+    negotiationDecision,
+    knownOfferPrices: [existingQuote, stage1Offer, stage2Offer].filter(Boolean),
+  });
+
+  const isClearCounteroffer =
+    Boolean(extractedPrice) &&
+    counterEval.isClearGuestPostCounteroffer &&
+    (modelCounterEligible ?? true) &&
+    !uncertaintyCheck.hasQuestionsOrUnrelatedInfo;
+
+  // Hard Decline (opted out / never accept guest posts)
+  if (negotiationDecision === 'Hard Declined') {
+    return {
+      action: 'hard_declined',
+      nextStage: 'Negotiation Rejected',
+      nextOutcome: 'Negotiation Rejected',
+      finalPrice: '',
+      stage1Offer,
+      stage2Offer,
+      optedOut: true,
+      requiresManualReview: false,
+      manualReviewReason: '',
+      logMessage: `Publisher declined guest posts / opted out (${receivedAtPKT}).`,
+      remarkNote: `Publisher declined guest posts (${receivedAtPKT})`,
+    };
+  }
+
+  // Initial Outreach reply (before Stage 1 was sent)
+  if (respondingToStage === 0) {
+    if (classification === 'Declined') {
+      return {
+        action: 'hard_declined',
+        nextStage: 'Negotiation Rejected',
+        nextOutcome: 'Negotiation Rejected',
+        finalPrice: '',
+        stage1Offer,
+        stage2Offer,
+        optedOut: true,
+        requiresManualReview: false,
+        manualReviewReason: '',
+        logMessage: `Publisher declined initial outreach (${receivedAtPKT}).`,
+        remarkNote: `Publisher declined outreach (${receivedAtPKT})`,
+      };
+    }
+
+    if (
+      uncertaintyCheck.hasQuestionsOrUnrelatedInfo ||
+      (modelRequiresManualReview && !stage1Calc.valid) ||
+      (extractedPrice && !counterEval.isClearGuestPostCounteroffer)
+    ) {
+      const reason =
+        uncertaintyCheck.reason ||
+        counterEval.holdReason ||
+        modelManualReviewReason ||
+        'Reply includes questions, unrelated pricing, or conditions requiring manual review.';
+      return {
+        action: 'manual_review',
+        nextStage: 'Manual Review Required',
+        nextOutcome: 'Manual Review Required',
+        finalPrice: '',
+        stage1Offer,
+        stage2Offer,
+        publisherCounteroffer: extractedPrice || site?.publisherCounteroffer,
+        requiresManualReview: true,
+        manualReviewReason: reason,
+        logMessage: `Initial reply flagged for manual review: ${reason}`,
+        remarkNote: `Manual review required: ${reason}`,
+      };
+    }
+
+    if (stage1Calc.valid && (classification === 'Price Quoted' || Boolean(extractedPrice))) {
+      return {
+        action: 'queue_stage_1',
+        nextStage: 'Stage 1 — Initial Offer Queued',
+        nextOutcome: 'In Progress',
+        finalPrice: '',
+        stage1Offer,
+        stage2Offer,
+        requiresManualReview: false,
+        manualReviewReason: '',
+        logMessage: `Publisher quoted ${effectiveQuote}. Prepared Stage 1 offer (${stage1Offer}) for user review.`,
+        remarkNote: `Quote ${effectiveQuote} received — Stage 1 (${stage1Offer}) queued for approval`,
+      };
+    }
+
+    if (modelIsUncertain && classification === 'Interested' && bodyText.includes('?')) {
+      const reason =
+        modelManualReviewReason ||
+        'Publisher asked questions without quoting a rate — review and customize reply.';
+      return {
+        action: 'manual_review',
+        nextStage: 'Manual Review Required',
+        nextOutcome: 'Manual Review Required',
+        finalPrice: '',
+        stage1Offer,
+        stage2Offer,
+        requiresManualReview: true,
+        manualReviewReason: reason,
+        logMessage: `Reply needs review before responding: ${reason}`,
+        remarkNote: `Manual review required: ${reason}`,
+      };
+    }
+
+    return {
+      action: 'queue_reply_rates',
+      nextStage: site?.negotiationStage || 'None',
+      nextOutcome: 'In Progress',
+      finalPrice: '',
+      stage1Offer,
+      stage2Offer,
+      requiresManualReview: false,
+      manualReviewReason: '',
+      logMessage: `Publisher showed interest without quoting a rate. Prepared rate inquiry reply for user review.`,
+      remarkNote: `Interested reply received — suggested reply queued for approval`,
+    };
+  }
+
+  // Stage 1 Reply Workflow
+  if (respondingToStage === 1) {
+    if (uncertaintyCheck.hasQuestionsOrUnrelatedInfo) {
+      const reason =
+        uncertaintyCheck.reason ||
+        counterEval.holdReason ||
+        modelManualReviewReason ||
+        'Unclear response or conditions require manual review.';
+      return {
+        action: 'manual_review',
+        nextStage: 'Manual Review Required',
+        nextOutcome: 'Manual Review Required',
+        finalPrice: '',
+        stage1Offer,
+        stage2Offer,
+        publisherCounteroffer: extractedPrice || site?.publisherCounteroffer,
+        requiresManualReview: true,
+        manualReviewReason: reason,
+        logMessage: `Held Stage 1 reply for manual review: ${reason}`,
+        remarkNote: `Stage 1 reply held: ${reason}`,
+      };
+    }
+
+    // 1a. Accepts Stage 1 -> Deal Confirmation
+    if (negotiationDecision === 'Accepted') {
+      const extractedNum = parseSimplePriceNumber(extractedPrice);
+      const stage1Num = parseSimplePriceNumber(stage1Offer);
+      const agreedPrice =
+        extractedPrice &&
+        extractedNum !== null &&
+        stage1Num !== null &&
+        extractedNum < stage1Num
+          ? extractedPrice
+          : stage1Offer || extractedPrice;
+
+      return {
+        action: 'queue_deal_confirmation',
+        nextStage: 'Deal Confirmation Queued',
+        nextOutcome: 'Accepted',
+        finalPrice: agreedPrice,
+        stage1Offer,
+        stage2Offer,
+        requiresManualReview: false,
+        manualReviewReason: '',
+        logMessage: `Publisher accepted Stage 1 offer (${agreedPrice}). Prepared Deal Confirmation draft for user approval.`,
+        remarkNote: `Stage 1 accepted (${agreedPrice}) on ${receivedAtPKT} — Deal Confirmation queued for approval`,
+      };
+    }
+
+    // 1b. Counteroffer after Stage 1 -> compare with Stage 2 price
+    if (
+      extractedPrice &&
+      (negotiationDecision === 'Counteroffer' || classification === 'Price Quoted')
+    ) {
+      if (!isClearCounteroffer) {
+        const reason =
+          counterEval.holdReason ||
+          modelCounterHoldReason ||
+          modelManualReviewReason ||
+          'Counteroffer is unclear or requires manual approval.';
+        return {
+          action: 'manual_review',
+          nextStage: 'Manual Review Required',
+          nextOutcome: 'Manual Review Required',
+          finalPrice: '',
+          stage1Offer,
+          stage2Offer,
+          publisherCounteroffer: extractedPrice,
+          requiresManualReview: true,
+          manualReviewReason: reason,
+          logMessage: `Held Stage 1 counteroffer (${extractedPrice}) for manual review: ${reason}`,
+          remarkNote: `Counteroffer (${extractedPrice}) held: ${reason}`,
+        };
+      }
+
+      const cmp = compareCounterofferToStage2(extractedPrice, stage2Offer);
+      if (cmp.decision === 'accept_counteroffer') {
+        return {
+          action: 'queue_deal_confirmation',
+          nextStage: 'Deal Confirmation Queued',
+          nextOutcome: 'Accepted',
+          finalPrice: extractedPrice,
+          stage1Offer,
+          stage2Offer,
+          publisherCounteroffer: extractedPrice,
+          requiresManualReview: false,
+          manualReviewReason: '',
+          logMessage: `Accepted Stage 1 counteroffer (${extractedPrice} < Stage 2 ${stage2Offer}). Preserved Stage 1 (${stage1Offer}) & Stage 2 (${stage2Offer}) and prepared Deal Confirmation for user approval.`,
+          remarkNote: `Counteroffer accepted (${extractedPrice} < Stage 2 ${stage2Offer}); Stage 1 & Stage 2 preserved — Deal Confirmation queued`,
+        };
+      }
+
+      if (cmp.decision === 'proceed_to_stage2') {
+        return {
+          action: 'queue_stage_2',
+          nextStage: 'Stage 2 — Second Offer Queued',
+          nextOutcome: 'In Progress',
+          finalPrice: '',
+          stage1Offer,
+          stage2Offer,
+          publisherCounteroffer: extractedPrice,
+          requiresManualReview: false,
+          manualReviewReason: '',
+          logMessage: `Counteroffer (${extractedPrice}) >= Stage 2 (${stage2Offer}). Prepared Stage 2 offer (${stage2Offer}) for user approval.`,
+          remarkNote: `Counteroffer (${extractedPrice}) >= Stage 2 (${stage2Offer}) — Stage 2 (${stage2Offer}) queued for approval`,
+        };
+      }
+
+      return {
+        action: 'manual_review',
+        nextStage: 'Manual Review Required',
+        nextOutcome: 'Manual Review Required',
+        finalPrice: '',
+        stage1Offer,
+        stage2Offer,
+        publisherCounteroffer: extractedPrice,
+        requiresManualReview: true,
+        manualReviewReason: cmp.reason,
+        logMessage: `Stage 1 counteroffer comparison requires review: ${cmp.reason}`,
+        remarkNote: `Manual review required: ${cmp.reason}`,
+      };
+    }
+
+    // 1c. Rejects Stage 1 / Too Low / Better Offer Requested -> Move to Stage 2
+    if (
+      negotiationDecision === 'Rejected Offer' ||
+      negotiationDecision === 'Too Low / Better Offer Requested' ||
+      classification === 'Declined'
+    ) {
+      return {
+        action: 'queue_stage_2',
+        nextStage: 'Stage 2 — Second Offer Queued',
+        nextOutcome: 'In Progress',
+        finalPrice: '',
+        stage1Offer,
+        stage2Offer,
+        requiresManualReview: false,
+        manualReviewReason: '',
+        logMessage: `Stage 1 rejected or rate too low (${negotiationDecision || classification}). Prepared Stage 2 offer (${stage2Offer}) for user approval.`,
+        remarkNote: `Stage 1 rejected — Stage 2 (${stage2Offer}) queued for approval`,
+      };
+    }
+
+    // 1d. Uncertain / Other -> Manual Review Required
+    const reason =
+      modelManualReviewReason ||
+      uncertaintyCheck.reason ||
+      'Webmaster reply after Stage 1 is unclear — manual review required.';
+    return {
+      action: 'manual_review',
+      nextStage: 'Manual Review Required',
+      nextOutcome: 'Manual Review Required',
+      finalPrice: '',
+      stage1Offer,
+      stage2Offer,
+      requiresManualReview: true,
+      manualReviewReason: reason,
+      logMessage: `Stage 1 reply requires manual review: ${reason}`,
+      remarkNote: `Manual review required: ${reason}`,
+    };
+  }
+
+  // Stage 2 Reply Workflow
+  if (respondingToStage === 2) {
+    if (uncertaintyCheck.hasQuestionsOrUnrelatedInfo) {
+      const reason =
+        uncertaintyCheck.reason ||
+        counterEval.holdReason ||
+        modelManualReviewReason ||
+        'Unclear response or conditions require manual review.';
+      return {
+        action: 'manual_review',
+        nextStage: 'Manual Review Required',
+        nextOutcome: 'Manual Review Required',
+        finalPrice: '',
+        stage1Offer,
+        stage2Offer,
+        publisherCounteroffer: extractedPrice || site?.publisherCounteroffer,
+        requiresManualReview: true,
+        manualReviewReason: reason,
+        logMessage: `Held Stage 2 reply for manual review: ${reason}`,
+        remarkNote: `Stage 2 reply held: ${reason}`,
+      };
+    }
+
+    // 2a. Accepts Stage 2 -> Deal Confirmation
+    if (negotiationDecision === 'Accepted') {
+      const extractedNum = parseSimplePriceNumber(extractedPrice);
+      const stage2Num = parseSimplePriceNumber(stage2Offer);
+      const agreedPrice =
+        extractedPrice &&
+        extractedNum !== null &&
+        stage2Num !== null &&
+        extractedNum < stage2Num
+          ? extractedPrice
+          : stage2Offer || extractedPrice;
+
+      return {
+        action: 'queue_deal_confirmation',
+        nextStage: 'Deal Confirmation Queued',
+        nextOutcome: 'Accepted',
+        finalPrice: agreedPrice,
+        stage1Offer,
+        stage2Offer,
+        requiresManualReview: false,
+        manualReviewReason: '',
+        logMessage: `Publisher accepted Stage 2 offer (${agreedPrice}). Prepared Deal Confirmation draft for user approval.`,
+        remarkNote: `Stage 2 accepted (${agreedPrice}) on ${receivedAtPKT} — Deal Confirmation queued for approval`,
+      };
+    }
+
+    // 2b. Counteroffer after Stage 2
+    if (
+      extractedPrice &&
+      (negotiationDecision === 'Counteroffer' || classification === 'Price Quoted')
+    ) {
+      if (isClearCounteroffer) {
+        return {
+          action: 'queue_deal_confirmation',
+          nextStage: 'Deal Confirmation Queued',
+          nextOutcome: 'Accepted',
+          finalPrice: extractedPrice,
+          stage1Offer,
+          stage2Offer,
+          publisherCounteroffer: extractedPrice,
+          requiresManualReview: false,
+          manualReviewReason: '',
+          logMessage: `Accepted clear Stage 2 counteroffer (${extractedPrice}). Preserved Stage 1 (${stage1Offer}) & Stage 2 (${stage2Offer}) and prepared Deal Confirmation for user approval.`,
+          remarkNote: `Clear Stage 2 counteroffer accepted (${extractedPrice}) — Deal Confirmation queued for approval`,
+        };
+      }
+
+      // If no clear counteroffer (unclear/range price without unrelated-ad/condition blockers), move to Stage 3
+      if (!counterEval.hasUnrelatedPrices && !counterEval.requiresAdditionalApproval) {
+        return {
+          action: 'queue_stage_3',
+          nextStage: 'Stage 3 — Best Rate Queued',
+          nextOutcome: 'Open for Stage 3',
+          finalPrice: '',
+          stage1Offer,
+          stage2Offer,
+          publisherCounteroffer: extractedPrice,
+          requiresManualReview: false,
+          manualReviewReason: '',
+          logMessage: `No clear counteroffer received after Stage 2 (${counterEval.holdReason || 'unclear amount'}). Prepared Stage 3 best discounted rate request for user approval.`,
+          remarkNote: `Unclear Stage 2 counteroffer — Stage 3 best rate request queued for approval`,
+        };
+      }
+
+      const reason =
+        counterEval.holdReason ||
+        modelCounterHoldReason ||
+        'Manual review required before accepting Stage 2 counteroffer.';
+      return {
+        action: 'manual_review',
+        nextStage: 'Manual Review Required',
+        nextOutcome: 'Manual Review Required',
+        finalPrice: '',
+        stage1Offer,
+        stage2Offer,
+        publisherCounteroffer: extractedPrice,
+        requiresManualReview: true,
+        manualReviewReason: reason,
+        logMessage: `Held Stage 2 counteroffer for manual review: ${reason}`,
+        remarkNote: `Stage 2 counteroffer held: ${reason}`,
+      };
+    }
+
+    // 2c. Rejects Stage 2 or asks for better price -> Move to Stage 3
+    if (
+      negotiationDecision === 'Rejected Offer' ||
+      negotiationDecision === 'Too Low / Better Offer Requested' ||
+      classification === 'Declined'
+    ) {
+      return {
+        action: 'queue_stage_3',
+        nextStage: 'Stage 3 — Best Rate Queued',
+        nextOutcome: 'Open for Stage 3',
+        finalPrice: '',
+        stage1Offer,
+        stage2Offer,
+        requiresManualReview: false,
+        manualReviewReason: '',
+        logMessage: `Stage 2 unsuccessful (${negotiationDecision || classification}). Prepared Stage 3 best discounted rate request for user approval.`,
+        remarkNote: `Stage 2 rejected / better rate needed — Stage 3 queued for approval`,
+      };
+    }
+
+    const reason =
+      modelManualReviewReason ||
+      uncertaintyCheck.reason ||
+      'Webmaster reply after Stage 2 is unclear — manual review required.';
+    return {
+      action: 'manual_review',
+      nextStage: 'Manual Review Required',
+      nextOutcome: 'Manual Review Required',
+      finalPrice: '',
+      stage1Offer,
+      stage2Offer,
+      requiresManualReview: true,
+      manualReviewReason: reason,
+      logMessage: `Stage 2 reply requires manual review: ${reason}`,
+      remarkNote: `Manual review required: ${reason}`,
+    };
+  }
+
+  // Stage 3 Reply Workflow
+  if (uncertaintyCheck.hasQuestionsOrUnrelatedInfo) {
+    const reason =
+      uncertaintyCheck.reason ||
+      counterEval.holdReason ||
+      modelManualReviewReason ||
+      'Stage 3 reply contains questions or conditions requiring manual review.';
+    return {
+      action: 'manual_review',
+      nextStage: 'Manual Review Required',
+      nextOutcome: 'Manual Review Required',
+      finalPrice: '',
+      stage1Offer,
+      stage2Offer,
+      stage3Rate: extractedPrice || site?.negotiationStage3Rate,
+      publisherCounteroffer: extractedPrice || site?.publisherCounteroffer,
+      requiresManualReview: true,
+      manualReviewReason: reason,
+      logMessage: `Held Stage 3 reply for manual review: ${reason}`,
+      remarkNote: `Stage 3 reply held: ${reason}`,
+    };
+  }
+
+  if (negotiationDecision === 'Accepted' && !extractedPrice && stage2Offer) {
+    return {
+      action: 'queue_deal_confirmation',
+      nextStage: 'Deal Confirmation Queued',
+      nextOutcome: 'Accepted',
+      finalPrice: stage2Offer,
+      stage1Offer,
+      stage2Offer,
+      requiresManualReview: false,
+      manualReviewReason: '',
+      logMessage: `Publisher agreed to prior rate (${stage2Offer}) in Stage 3 reply. Prepared Deal Confirmation for user approval.`,
+      remarkNote: `Publisher accepted ${stage2Offer} in Stage 3 — Deal Confirmation queued for approval`,
+    };
+  }
+
+  if (extractedPrice) {
+    if (isClearCounteroffer) {
+      return {
+        action: 'queue_deal_confirmation',
+        nextStage: 'Deal Confirmation Queued',
+        nextOutcome: 'Accepted',
+        finalPrice: extractedPrice,
+        stage1Offer,
+        stage2Offer,
+        stage3Rate: extractedPrice,
+        publisherCounteroffer: extractedPrice,
+        requiresManualReview: false,
+        manualReviewReason: '',
+        logMessage: `Publisher proposed clear final rate (${extractedPrice}) in Stage 3. Prepared Deal Confirmation draft for user approval.`,
+        remarkNote: `Stage 3 discounted rate (${extractedPrice}) agreed — Deal Confirmation queued for approval`,
+      };
+    }
+    const reason =
+      counterEval.holdReason ||
+      modelCounterHoldReason ||
+      'Stage 3 rate requires manual review before Deal Confirmation.';
+    return {
+      action: 'manual_review',
+      nextStage: 'Manual Review Required',
+      nextOutcome: 'Manual Review Required',
+      finalPrice: '',
+      stage1Offer,
+      stage2Offer,
+      stage3Rate: extractedPrice,
+      publisherCounteroffer: extractedPrice,
+      requiresManualReview: true,
+      manualReviewReason: reason,
+      logMessage: `Held Stage 3 offer (${extractedPrice}) for manual review: ${reason}`,
+      remarkNote: `Stage 3 offer (${extractedPrice}) held: ${reason}`,
+    };
+  }
+
+  const fallbackReason =
+    modelManualReviewReason ||
+    uncertaintyCheck.reason ||
+    'Stage 3 reply does not state a clear agreed price — manual review required.';
+  return {
+    action: 'manual_review',
+    nextStage: 'Manual Review Required',
+    nextOutcome: 'Manual Review Required',
+    finalPrice: '',
+    stage1Offer,
+    stage2Offer,
+    requiresManualReview: true,
+    manualReviewReason: fallbackReason,
+    logMessage: `Stage 3 reply needs manual review: ${fallbackReason}`,
+    remarkNote: `Manual review required (${receivedAtPKT}): ${fallbackReason}`,
+  };
+}
+
 export interface ImportedSiteInput {
   url: string;
   country?: string;
   categories?: string[];
   da?: number | null;
+  pa?: number | null;
   monthlyTraffic?: number | null;
 }
 
@@ -671,6 +1330,7 @@ export function deduplicateAndBuildRows(
         importedCats.length > 0 ||
         (importedCountry && importedCountry !== 'Unknown' && existingMatch.country === 'Unknown') ||
         (item.da !== undefined && item.da !== null && (existingMatch.da === undefined || existingMatch.da === null)) ||
+        (item.pa !== undefined && item.pa !== null && (existingMatch.pa === undefined || existingMatch.pa === null)) ||
         (item.monthlyTraffic !== undefined &&
           item.monthlyTraffic !== null &&
           (existingMatch.monthlyTraffic === undefined || existingMatch.monthlyTraffic === null))
@@ -687,6 +1347,7 @@ export function deduplicateAndBuildRows(
               ? existingMatch.country
               : importedCountry || 'Unknown',
           da: existingMatch.da ?? item.da ?? null,
+          pa: existingMatch.pa ?? item.pa ?? null,
           monthlyTraffic: existingMatch.monthlyTraffic ?? item.monthlyTraffic ?? null,
         });
       }
@@ -723,6 +1384,9 @@ export function deduplicateAndBuildRows(
       if (newMatch.da === undefined || newMatch.da === null) {
         newMatch.da = item.da ?? null;
       }
+      if (newMatch.pa === undefined || newMatch.pa === null) {
+        newMatch.pa = item.pa ?? null;
+      }
       if (newMatch.monthlyTraffic === undefined || newMatch.monthlyTraffic === null) {
         newMatch.monthlyTraffic = item.monthlyTraffic ?? null;
       }
@@ -758,6 +1422,7 @@ export function deduplicateAndBuildRows(
       category: formatCategoriesString(importedCats),
       categories: importedCats,
       da: item.da ?? null,
+      pa: item.pa ?? null,
       monthlyTraffic: item.monthlyTraffic ?? null,
       contactEmail: '',
       secondaryEmails: '',
@@ -820,11 +1485,12 @@ export async function parseUploadedSpreadsheet(file: File): Promise<ImportedSite
     'sitio web',
     'original input',
   ]);
-  const hasHeader = urlHeaderIdx !== -1 || headerCells.some((h) => ['category', 'categories', 'country', 'da'].includes(h));
+  const hasHeader = urlHeaderIdx !== -1 || headerCells.some((h) => ['category', 'categories', 'country', 'da', 'pa', 'traffic'].includes(h));
   const urlCol = urlHeaderIdx !== -1 ? urlHeaderIdx : 0;
   const catCol = findCol(['categories', 'category', 'niche', 'niches']);
   const countryCol = findCol(['country', 'country name']);
   const daCol = findCol(['da', 'domain authority']);
+  const paCol = findCol(['pa', 'page authority']);
   const trafficCol = findCol(['monthly traffic', 'traffic', 'organic traffic']);
 
   const parsed: ImportedSiteInput[] = [];
@@ -841,6 +1507,7 @@ export async function parseUploadedSpreadsheet(file: File): Promise<ImportedSite
         : undefined;
     const countryRaw = countryCol !== -1 ? String(row[countryCol] ?? '').trim() : '';
     const da = daCol !== -1 ? parseOptionalMetric(row[daCol]) : undefined;
+    const pa = paCol !== -1 ? parseOptionalMetric(row[paCol]) : undefined;
     const monthlyTraffic =
       trafficCol !== -1 ? parseOptionalMetric(row[trafficCol]) : undefined;
 
@@ -849,10 +1516,192 @@ export async function parseUploadedSpreadsheet(file: File): Promise<ImportedSite
       ...(countryRaw ? { country: normalizeCountryName(countryRaw) } : {}),
       ...(categories && categories.length > 0 ? { categories } : {}),
       ...(da !== undefined ? { da } : {}),
+      ...(pa !== undefined ? { pa } : {}),
       ...(monthlyTraffic !== undefined ? { monthlyTraffic } : {}),
     });
   }
   return parsed;
+}
+
+export function mergeSheetAndAppSites(
+  appSites: WebsiteRow[],
+  sheetSites: WebsiteRow[]
+): {
+  mergedSites: WebsiteRow[];
+  importedFromSheetCount: number;
+  updatedFromSheetCount: number;
+} {
+  if (sheetSites.length === 0) {
+    return {
+      mergedSites: appSites,
+      importedFromSheetCount: 0,
+      updatedFromSheetCount: 0,
+    };
+  }
+
+  const normalizeKey = (s: Pick<WebsiteRow, 'domainName' | 'websiteUrl'>): string => {
+    const raw = (s.domainName || s.websiteUrl || '').trim();
+    const norm = normalizeWebsiteUrl(raw);
+    return (norm.valid ? norm.domainName : raw).toLowerCase();
+  };
+
+  const sheetByDomain = new Map<string, WebsiteRow>();
+  for (const s of sheetSites) {
+    const key = normalizeKey(s);
+    if (key && !sheetByDomain.has(key)) {
+      sheetByDomain.set(key, s);
+    }
+  }
+
+  const pickVal = (appVal: string | undefined, sheetVal: string | undefined): string => {
+    if (!isBlankOrUnavailableValue(appVal)) return (appVal || '').trim();
+    if (!isBlankOrUnavailableValue(sheetVal)) return (sheetVal || '').trim();
+    return (appVal || sheetVal || '').trim();
+  };
+
+  const pickSheetStatus = <T extends string>(
+    appStatus: T | undefined,
+    sheetStatus: T | undefined,
+    initialValues: string[]
+  ): T => {
+    const initialSet = new Set(initialValues.map((x) => x.toLowerCase()));
+    const a = (appStatus || '').trim();
+    const b = (sheetStatus || '').trim();
+    if (a && !initialSet.has(a.toLowerCase())) return a as T;
+    if (b && !initialSet.has(b.toLowerCase())) return b as T;
+    return (a || b || initialValues[0]) as T;
+  };
+
+  let updatedFromSheetCount = 0;
+  const seenDomains = new Set<string>();
+
+  const mergedExisting = appSites.map((appRow) => {
+    const key = normalizeKey(appRow);
+    if (key) seenDomains.add(key);
+    const sheetRow = key ? sheetByDomain.get(key) : undefined;
+    if (!sheetRow) return appRow;
+
+    const mergedCats = mergeCategories(
+      getSiteCategories(appRow),
+      getSiteCategories(sheetRow),
+      { canonicalOnly: false }
+    );
+    const nextCountry = !isBlankOrUnavailableValue(appRow.country)
+      ? appRow.country
+      : !isBlankOrUnavailableValue(sheetRow.country)
+        ? sheetRow.country
+        : appRow.country || 'Unknown';
+    const nextDa = appRow.da ?? sheetRow.da ?? null;
+    const nextPa = appRow.pa ?? sheetRow.pa ?? null;
+    const nextTraffic = appRow.monthlyTraffic ?? sheetRow.monthlyTraffic ?? null;
+    const nextEmail = pickVal(appRow.contactEmail, sheetRow.contactEmail);
+    const nextResearch = pickSheetStatus(
+      appRow.researchStatus === 'Researched' ? 'Completed' : appRow.researchStatus,
+      sheetRow.researchStatus,
+      ['Pending', 'In Progress']
+    );
+    const nextEmailStatus = pickSheetStatus(
+      appRow.emailStatus,
+      sheetRow.emailStatus,
+      ['Not Started']
+    );
+    const nextReplyStatus = pickSheetStatus(
+      appRow.replyStatus,
+      sheetRow.replyStatus,
+      ['No Reply']
+    );
+    const nextNegotiationStage = pickSheetStatus(
+      appRow.negotiationStage,
+      sheetRow.negotiationStage,
+      ['None', 'Not Started']
+    );
+    const nextQuoted = pickVal(appRow.quotedPrice, sheetRow.quotedPrice);
+    const nextStage1 = pickVal(appRow.negotiationOffer, sheetRow.negotiationOffer);
+    const nextStage2 = pickVal(
+      appRow.negotiationStage2Offer,
+      sheetRow.negotiationStage2Offer
+    );
+    const nextStage3Rate = pickVal(
+      appRow.negotiationStage3Rate,
+      sheetRow.negotiationStage3Rate
+    );
+    const nextCounter = pickVal(
+      appRow.publisherCounteroffer,
+      sheetRow.publisherCounteroffer
+    );
+    const nextFinal = pickVal(appRow.finalPrice, sheetRow.finalPrice);
+    const nextSentDate = pickVal(appRow.emailSentDate, sheetRow.emailSentDate);
+    const nextTerms = pickVal(appRow.termsOffered, sheetRow.termsOffered);
+    const nextRemarks = pickVal(appRow.remarks, sheetRow.remarks);
+
+    const changed =
+      nextCountry !== appRow.country ||
+      nextDa !== (appRow.da ?? null) ||
+      nextPa !== (appRow.pa ?? null) ||
+      nextTraffic !== (appRow.monthlyTraffic ?? null) ||
+      nextEmail !== appRow.contactEmail ||
+      nextResearch !== appRow.researchStatus ||
+      nextEmailStatus !== appRow.emailStatus ||
+      nextReplyStatus !== appRow.replyStatus ||
+      nextQuoted !== appRow.quotedPrice ||
+      nextFinal !== appRow.finalPrice ||
+      formatCategoriesString(mergedCats) !== formatCategoriesString(getSiteCategories(appRow));
+
+    if (changed) updatedFromSheetCount++;
+
+    return {
+      ...appRow,
+      country: nextCountry,
+      categories: mergedCats,
+      category: formatCategoriesString(mergedCats),
+      da: nextDa,
+      pa: nextPa,
+      monthlyTraffic: nextTraffic,
+      contactEmail: nextEmail,
+      researchStatus: nextResearch,
+      emailStatus: nextEmailStatus,
+      emailSentDate: nextSentDate,
+      replyStatus: nextReplyStatus,
+      quotedPrice: nextQuoted,
+      negotiationOffer: nextStage1,
+      negotiationStage2Offer: nextStage2,
+      negotiationStage3Rate: nextStage3Rate,
+      publisherCounteroffer: nextCounter,
+      negotiationStage: nextNegotiationStage,
+      negotiationOutcome:
+        nextNegotiationStage === 'Spreadsheet Archived'
+          ? 'Spreadsheet Archived'
+          : nextNegotiationStage === 'Deal Confirmed'
+            ? 'Deal Confirmed'
+            : appRow.negotiationOutcome || sheetRow.negotiationOutcome,
+      dealStatus:
+        nextNegotiationStage === 'Spreadsheet Archived'
+          ? 'Spreadsheet Archived'
+          : nextNegotiationStage === 'Deal Confirmed'
+            ? 'Deal Confirmed'
+            : appRow.dealStatus || sheetRow.dealStatus,
+      finalPrice: nextFinal,
+      termsOffered: nextTerms,
+      remarks: nextRemarks,
+    };
+  });
+
+  const newFromSheet: WebsiteRow[] = [];
+  for (const sheetRow of sheetSites) {
+    const key = normalizeKey(sheetRow);
+    if (!key || seenDomains.has(key)) continue;
+    seenDomains.add(key);
+    newFromSheet.push({
+      ...sheetRow,
+      no: mergedExisting.length + newFromSheet.length + 1,
+    });
+  }
+
+  return {
+    mergedSites: [...mergedExisting, ...newFromSheet],
+    importedFromSheetCount: newFromSheet.length,
+    updatedFromSheetCount,
+  };
 }
 
 export function computeFinalReport(
@@ -1015,59 +1864,63 @@ export function exportOutreachExcel(
 ): void {
   const wb = XLSX.utils.book_new();
 
-  const masterRows = sites.map((s, idx) => {
+  const masterRows = sites.map((s) => {
     const categoriesStr = formatCategoriesString(getSiteCategories(s));
+    const stage3Counter = [s.negotiationStage3Rate, s.publisherCounteroffer]
+      .map((x) => (x || '').trim())
+      .filter(Boolean)
+      .join(' / ');
+    const dealTerms = [s.backlinkTerms, s.paymentMethod, s.termsOffered]
+      .map((x) => (x || '').trim())
+      .filter(Boolean)
+      .join(' · ');
     return {
-      'No.': idx + 1,
-      'Website URL': s.websiteUrl,
       'Domain Name': s.domainName,
-      Country: s.country,
-      Category: categoriesStr,
       DA: s.da ?? '',
-      'Monthly Traffic': s.monthlyTraffic ?? '',
+      PA: s.pa ?? '',
+      Traffic: s.monthlyTraffic ?? '',
+      Country: s.country,
+      'Research Status': s.researchStatus === 'Researched' ? 'Completed' : s.researchStatus,
       'Contact Email': s.contactEmail,
-      'Secondary Emails': s.secondaryEmails,
-      'Research Status': s.researchStatus,
-      Language: 'en',
-      'Email Sent Date (PKT)': s.emailSentDate,
       'Email Status': s.emailStatus,
-      Remarks: s.remarks,
+      'Sent Date': s.emailSentDate,
       'Reply Status': s.replyStatus,
       'Quoted Price': s.quotedPrice,
-      'Stage 1 Offer': s.negotiationOffer || '',
-      'Stage 2 Offer': s.negotiationStage2Offer || '',
-      'Stage 3 Quoted Rate': s.negotiationStage3Rate || '',
-      'Publisher Counteroffer': s.publisherCounteroffer || '',
-      'Negotiation Stage': s.negotiationStage || 'None',
-      'Negotiation Response': s.negotiationResponse || '',
-      'Negotiation Status': s.negotiationOutcome || 'In Progress',
+      'Stage 1 (20%)': s.negotiationOffer || '',
+      'Stage 2 (35%)': s.negotiationStage2Offer || '',
+      'Stage 3 / Counter': stage3Counter,
+      Negotiation: computeDealStatus(s),
       'Final Price': s.finalPrice || '',
-      'Payment Method': s.paymentMethod || '',
-      'Backlink Terms': s.backlinkTerms || '',
-      'Deal Confirmed Date': s.dealConfirmedAtPKT || '',
-      'Terms Offered': s.termsOffered,
-      'Next Follow-Up Date (PKT)': s.nextFollowUpDate,
-      'Follow-Up Count': s.followUpCount,
-      'Sender Account': s.senderAccount,
+      'Deal Terms': dealTerms,
+      Remarks: s.remarks,
+      Categories: categoriesStr,
     };
   });
   XLSX.utils.book_append_sheet(
     wb,
-    XLSX.utils.json_to_sheet(masterRows),
+    XLSX.utils.json_to_sheet(masterRows, {
+      header: Array.from(SHEET_MASTER_HEADERS),
+    }),
     'Outreach Master'
   );
 
-  const finalResultsRows = sites.map((s) => ({
+  const finalizedSites = sites.filter(isFinalizedDealSite);
+  const finalResultsRows = finalizedSites.map((s) => ({
     'Website URL': s.websiteUrl,
     'Domain Name': s.domainName,
     Country: s.country || 'Unknown',
-    'Quoted Price': s.quotedPrice || '',
+    DA: s.da ?? '',
+    PA: s.pa ?? '',
+    Traffic: s.monthlyTraffic ?? '',
     'Final Price': s.finalPrice || '',
+    'Quoted Price': s.quotedPrice || '',
     Category: formatCategoriesString(getSiteCategories(s)),
   }));
   XLSX.utils.book_append_sheet(
     wb,
-    XLSX.utils.json_to_sheet(finalResultsRows),
+    XLSX.utils.json_to_sheet(finalResultsRows, {
+      header: Array.from(FINAL_RESULTS_HEADERS),
+    }),
     'Final Results'
   );
 
@@ -1134,36 +1987,36 @@ export function exportOutreachExcel(
 }
 
 export function exportOutreachCsv(sites: WebsiteRow[]): void {
-  const rows = sites.map((s, idx) => ({
-    'No.': idx + 1,
-    'Website URL': s.websiteUrl,
+  const rows = sites.map((s) => ({
     'Domain Name': s.domainName,
-    Country: s.country,
-    Category: formatCategoriesString(getSiteCategories(s)),
     DA: s.da ?? '',
-    'Monthly Traffic': s.monthlyTraffic ?? '',
+    PA: s.pa ?? '',
+    Traffic: s.monthlyTraffic ?? '',
+    Country: s.country,
+    'Research Status': s.researchStatus === 'Researched' ? 'Completed' : s.researchStatus,
     'Contact Email': s.contactEmail,
-    'Research Status': s.researchStatus,
-    'Email Sent Date': s.emailSentDate,
     'Email Status': s.emailStatus,
-    Remarks: s.remarks,
+    'Sent Date': s.emailSentDate,
     'Reply Status': s.replyStatus,
     'Quoted Price': s.quotedPrice,
-    'Stage 1 Offer': s.negotiationOffer || '',
-    'Stage 2 Offer': s.negotiationStage2Offer || '',
-    'Stage 3 Quoted Rate': s.negotiationStage3Rate || '',
-    'Publisher Counteroffer': s.publisherCounteroffer || '',
-    'Negotiation Stage': s.negotiationStage || 'None',
-    'Negotiation Response': s.negotiationResponse || '',
-    'Negotiation Status': s.negotiationOutcome || 'In Progress',
+    'Stage 1 (20%)': s.negotiationOffer || '',
+    'Stage 2 (35%)': s.negotiationStage2Offer || '',
+    'Stage 3 / Counter': [s.negotiationStage3Rate, s.publisherCounteroffer]
+      .map((x) => (x || '').trim())
+      .filter(Boolean)
+      .join(' / '),
+    Negotiation: computeDealStatus(s),
     'Final Price': s.finalPrice || '',
-    'Payment Method': s.paymentMethod || '',
-    'Backlink Terms': s.backlinkTerms || '',
-    'Deal Confirmed Date': s.dealConfirmedAtPKT || '',
-    'Terms Offered': s.termsOffered,
-    'Next Follow-Up Date': s.nextFollowUpDate,
+    'Deal Terms': [s.backlinkTerms, s.paymentMethod, s.termsOffered]
+      .map((x) => (x || '').trim())
+      .filter(Boolean)
+      .join(' · '),
+    Remarks: s.remarks,
+    Categories: formatCategoriesString(getSiteCategories(s)),
   }));
-  const ws = XLSX.utils.json_to_sheet(rows);
+  const ws = XLSX.utils.json_to_sheet(rows, {
+    header: Array.from(SHEET_MASTER_HEADERS),
+  });
   const csv = XLSX.utils.sheet_to_csv(ws);
   const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
   const url = URL.createObjectURL(blob);
@@ -1173,3 +2026,254 @@ export function exportOutreachCsv(sites: WebsiteRow[]): void {
   a.click();
   URL.revokeObjectURL(url);
 }
+
+export function isRegeneratableDraft(draft: OutreachDraft): boolean {
+  return (
+    draft.approvalStatus === 'Draft' ||
+    draft.approvalStatus === 'Pending Approval' ||
+    draft.approvalStatus === 'Approved'
+  );
+}
+
+export function regenerateOutreachDraft(
+  draft: OutreachDraft,
+  site: WebsiteRow | undefined,
+  settings: OutreachSettings,
+  senderEmail: string,
+  replies: GmailReplyItem[] = []
+): OutreachDraft {
+  if (!isRegeneratableDraft(draft)) {
+    return draft;
+  }
+
+  const domainName = site?.domainName || draft.domainName;
+  const resolvedCategories = site
+    ? getSiteCategories(site)
+    : draft.categories || parseCategories(draft.category || '');
+  const resolvedCategoryStr =
+    resolvedCategories.length > 0
+      ? formatCategoriesString(resolvedCategories)
+      : draft.category;
+  const resolvedCountry = site?.country || draft.country;
+  const siteEmail = (site?.contactEmail || '').trim();
+  const resolvedToEmail =
+    siteEmail && isValidOutreachEmail(siteEmail).valid
+      ? siteEmail
+      : draft.toEmail;
+
+  const baseSite: WebsiteRow = site || {
+    id: draft.siteId,
+    no: 0,
+    websiteUrl: `https://${domainName}`,
+    domainName,
+    country: resolvedCountry,
+    category: resolvedCategoryStr,
+    categories: resolvedCategories,
+    contactEmail: resolvedToEmail,
+    secondaryEmails: '',
+    researchStatus: 'Completed',
+    emailSentDate: '',
+    emailStatus: 'Not Started',
+    remarks: '',
+    replyStatus: 'No Reply',
+    quotedPrice: '',
+    finalPrice: '',
+    termsOffered: '',
+    nextFollowUpDate: '',
+    fitScore: 'Medium-Fit',
+    language: 'en',
+    gmailThreadId: draft.threadId || '',
+    gmailMessageId: '',
+    senderAccount: senderEmail,
+    followUpCount: 0,
+    lastReplyDate: '',
+    optedOut: false,
+  };
+
+  let nextSubject = draft.subject;
+  let nextBody = draft.body;
+  let nextNegotiationOffer = draft.negotiationOffer;
+  let nextDealPrice = draft.dealPrice;
+
+  if (draft.isNegotiation) {
+    const stageNum = draft.negotiationStage || 1;
+    const threadSubject = site?.originalEmailSubject || draft.subject;
+
+    if (stageNum === 4) {
+      const dealPrice = (
+        draft.dealPrice ||
+        draft.negotiationOffer ||
+        site?.finalPrice ||
+        ''
+      ).trim();
+      const email = buildDealConfirmationEmail(
+        dealPrice,
+        domainName,
+        settings.senderName,
+        threadSubject,
+        {
+          templateSubject: settings.dealConfirmationSubject,
+          templateBody: settings.dealConfirmationBody,
+          domainName,
+          siteName: site?.siteName,
+          quotedPrice: site?.quotedPrice,
+          stage1Offer: site?.negotiationOffer,
+          stage2Offer: site?.negotiationStage2Offer,
+          senderCompany: settings.senderCompany,
+          senderEmail,
+        }
+      );
+      nextSubject = email.subject;
+      nextBody = email.body;
+      nextDealPrice = dealPrice || draft.dealPrice;
+      nextNegotiationOffer = dealPrice || draft.negotiationOffer;
+    } else if (stageNum === 3) {
+      const email = buildStage3NegotiationEmail(
+        settings.senderName,
+        threadSubject,
+        {
+          templateSubject: settings.stage3Subject,
+          templateBody: settings.stage3Body,
+          domainName,
+          siteName: site?.siteName,
+          quotedPrice: site?.quotedPrice,
+          stage1Offer: site?.negotiationOffer,
+          stage2Offer: site?.negotiationStage2Offer,
+          senderCompany: settings.senderCompany,
+          senderEmail,
+        }
+      );
+      nextSubject = email.subject;
+      nextBody = email.body;
+    } else if (stageNum === 2) {
+      const offer = calculateStage2Offer(site?.quotedPrice || '', settings);
+      const offerPrice = offer.valid
+        ? offer.formattedOffer
+        : draft.negotiationOffer || '';
+      const email = buildStage2NegotiationEmail(
+        offerPrice,
+        settings.senderName,
+        threadSubject,
+        {
+          templateSubject: settings.stage2Subject,
+          templateBody: settings.stage2Body,
+          domainName,
+          siteName: site?.siteName,
+          quotedPrice: site?.quotedPrice,
+          stage1Offer: site?.negotiationOffer,
+          senderCompany: settings.senderCompany,
+          senderEmail,
+        }
+      );
+      nextSubject = email.subject;
+      nextBody = email.body;
+      nextNegotiationOffer = offerPrice;
+    } else {
+      const offer = calculateStage1Offer(site?.quotedPrice || '', settings);
+      const offerPrice = offer.valid
+        ? offer.formattedOffer
+        : draft.negotiationOffer || '';
+      const email = buildStage1NegotiationEmail(
+        offerPrice,
+        settings.senderName,
+        threadSubject,
+        {
+          templateSubject: settings.stage1Subject,
+          templateBody: settings.stage1Body,
+          domainName,
+          siteName: site?.siteName,
+          quotedPrice: site?.quotedPrice,
+          senderCompany: settings.senderCompany,
+          senderEmail,
+        }
+      );
+      nextSubject = email.subject;
+      nextBody = email.body;
+      nextNegotiationOffer = offerPrice;
+    }
+  } else if (draft.isFollowUp) {
+    const fuNum = draft.followUpNumber || 1;
+    const text = buildFollowUpDraftText(
+      baseSite,
+      fuNum,
+      settings,
+      senderEmail
+    );
+    nextSubject = site?.originalEmailSubject
+      ? formatThreadReplySubject(site.originalEmailSubject, text.subject)
+      : text.subject;
+    nextBody = text.body;
+  } else if (draft.suggestionKind === 'reply') {
+    const matchedReply =
+      replies.find(
+        (r) => draft.replyMessageId && r.messageId === draft.replyMessageId
+      ) || replies.find((r) => r.siteId === draft.siteId);
+    if (matchedReply) {
+      const replyText = buildInterestedReplyDraftText(site, matchedReply, settings);
+      nextSubject = replyText.subject;
+      nextBody = replyText.body;
+    }
+  } else {
+    nextSubject = personalizeTemplate(
+      settings.englishSubject || DEFAULT_SETTINGS.englishSubject,
+      baseSite,
+      settings,
+      senderEmail
+    );
+    nextBody = personalizeTemplate(
+      settings.englishBody || DEFAULT_SETTINGS.englishBody,
+      baseSite,
+      settings,
+      senderEmail
+    );
+  }
+
+  return {
+    ...draft,
+    domainName,
+    toEmail: resolvedToEmail,
+    country: resolvedCountry,
+    category: resolvedCategoryStr,
+    categories: resolvedCategories,
+    language: 'en',
+    subject: nextSubject,
+    body: nextBody,
+    negotiationOffer: nextNegotiationOffer,
+    dealPrice: nextDealPrice,
+    isEdited: false,
+    isGeminiGenerated: false,
+    approvalStatus: 'Pending Approval',
+    queuedForAutoSend: false,
+    scheduledSendAtMs: undefined,
+    scheduledForPKT: undefined,
+    errorReason: undefined,
+  };
+}
+
+export function computeRandomQueueDelayMs(
+  minDelayMinutes: number,
+  maxDelayMinutes: number
+): number {
+  const safeMin =
+    typeof minDelayMinutes === 'number' && Number.isFinite(minDelayMinutes)
+      ? Math.max(0, minDelayMinutes)
+      : 2;
+  const safeMax =
+    typeof maxDelayMinutes === 'number' && Number.isFinite(maxDelayMinutes)
+      ? Math.max(safeMin, maxDelayMinutes)
+      : Math.max(safeMin, 6);
+  const minMs = Math.round(safeMin * 60 * 1000);
+  const maxMs = Math.round(safeMax * 60 * 1000);
+  if (maxMs <= minMs) return minMs;
+  return minMs + Math.floor(Math.random() * (maxMs - minMs + 1));
+}
+
+export function formatCountdownSeconds(totalSeconds: number): string {
+  const safe = Math.max(0, Math.ceil(totalSeconds));
+  const mins = Math.floor(safe / 60);
+  const secs = safe % 60;
+  if (mins <= 0) return `${secs}s`;
+  return `${mins}m ${String(secs).padStart(2, '0')}s`;
+}
+
+

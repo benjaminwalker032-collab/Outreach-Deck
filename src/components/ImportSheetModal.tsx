@@ -207,39 +207,39 @@ export const ImportSheetModal: React.FC<ImportSheetModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 p-4 dark:bg-slate-950/75"
       role="dialog"
       aria-modal="true"
     >
-      <div className="w-full max-w-2xl rounded-lg border border-slate-200 bg-white">
-        <div className="flex items-center justify-between border-b border-slate-200 px-6 py-4">
+      <div className="w-full max-w-2xl rounded-lg border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+        <div className="flex items-center justify-between border-b border-slate-200 px-6 py-4 dark:border-slate-800">
           <div>
-            <h2 className="text-base font-semibold text-slate-900">
+            <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
               Import Websites & Sync Google Sheet
             </h2>
-            <p className="mt-0.5 text-xs text-slate-500">
-              URLs are normalized, deduplicated by domain, and preserved in the Original Data tab.
+            <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+              Syncs seamlessly with Outreach Master and Final Results worksheets using column-name mapping.
             </p>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="rounded-md p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-600"
+            className="rounded-md p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-600 dark:text-slate-500 dark:hover:bg-slate-800 dark:hover:text-slate-300"
             aria-label="Close modal"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
-        <div className="border-b border-slate-200 px-6 pt-3">
+        <div className="border-b border-slate-200 px-6 pt-3 dark:border-slate-800">
           <div className="flex gap-1">
             <button
               type="button"
               onClick={() => setActiveTab('sheet')}
               className={`border-b-2 px-3 py-2 text-sm font-medium transition-colors whitespace-nowrap ${
                 activeTab === 'sheet'
-                  ? 'border-blue-700 text-blue-700'
-                  : 'border-transparent text-slate-600 hover:text-slate-900'
+                  ? 'border-blue-700 text-blue-700 dark:border-blue-400 dark:text-blue-400'
+                  : 'border-transparent text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
               }`}
             >
               Google Sheet
@@ -249,8 +249,8 @@ export const ImportSheetModal: React.FC<ImportSheetModalProps> = ({
               onClick={() => setActiveTab('file')}
               className={`border-b-2 px-3 py-2 text-sm font-medium transition-colors whitespace-nowrap ${
                 activeTab === 'file'
-                  ? 'border-blue-700 text-blue-700'
-                  : 'border-transparent text-slate-600 hover:text-slate-900'
+                  ? 'border-blue-700 text-blue-700 dark:border-blue-400 dark:text-blue-400'
+                  : 'border-transparent text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
               }`}
             >
               Upload Excel / CSV
@@ -260,8 +260,8 @@ export const ImportSheetModal: React.FC<ImportSheetModalProps> = ({
               onClick={() => setActiveTab('paste')}
               className={`border-b-2 px-3 py-2 text-sm font-medium transition-colors whitespace-nowrap ${
                 activeTab === 'paste'
-                  ? 'border-blue-700 text-blue-700'
-                  : 'border-transparent text-slate-600 hover:text-slate-900'
+                  ? 'border-blue-700 text-blue-700 dark:border-blue-400 dark:text-blue-400'
+                  : 'border-transparent text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
               }`}
             >
               Paste URLs
@@ -271,7 +271,7 @@ export const ImportSheetModal: React.FC<ImportSheetModalProps> = ({
 
         <div className="p-6">
           {!accessToken && activeTab === 'sheet' && (
-            <div className="mb-4 flex items-center justify-between rounded-md border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900">
+            <div className="mb-4 flex items-center justify-between rounded-md border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900 dark:border-amber-800/80 dark:bg-amber-950/50 dark:text-amber-200">
               <span>Sign in with Google first to connect or create a Google Sheet.</span>
               <button
                 type="button"
@@ -286,7 +286,7 @@ export const ImportSheetModal: React.FC<ImportSheetModalProps> = ({
           {activeTab === 'sheet' && (
             <div className="space-y-5">
               <div>
-                <label className="block text-xs font-medium text-slate-700">
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
                   Connect Existing Google Sheet (URL or Spreadsheet ID)
                 </label>
                 <div className="mt-1.5 flex gap-2">
@@ -295,13 +295,13 @@ export const ImportSheetModal: React.FC<ImportSheetModalProps> = ({
                     value={sheetInput}
                     onChange={(e) => setSheetInput(e.target.value)}
                     placeholder="https://docs.google.com/spreadsheets/d/..."
-                    className="flex-1 rounded-md border border-slate-200 px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-700 focus:outline-none"
+                    className="flex-1 rounded-md border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-700 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-500 dark:focus:border-blue-500"
                   />
                   <button
                     type="button"
                     disabled={busy || !sheetInput.trim()}
                     onClick={handleLoadMetadata}
-                    className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-white px-4 py-2 text-sm font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap"
+                    className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-white px-4 py-2 text-sm font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700 whitespace-nowrap"
                   >
                     <Link2 className="h-4 w-4" />
                     Load Sheet
@@ -310,20 +310,20 @@ export const ImportSheetModal: React.FC<ImportSheetModalProps> = ({
               </div>
 
               {meta && (
-                <div className="rounded-md border border-slate-200 bg-slate-50 p-4 space-y-3">
-                  <div className="flex items-center justify-between text-xs text-slate-600">
-                    <span className="font-medium text-slate-900">{meta.title}</span>
+                <div className="space-y-3 rounded-md border border-slate-200 bg-slate-50 p-4 dark:border-slate-800 dark:bg-slate-800/60">
+                  <div className="flex items-center justify-between text-xs text-slate-600 dark:text-slate-400">
+                    <span className="font-medium text-slate-900 dark:text-slate-100">{meta.title}</span>
                     <span className="font-mono-tabular">{meta.spreadsheetId}</span>
                   </div>
                   <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                     <div>
-                      <label className="block text-xs font-medium text-slate-700">
+                      <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
                         Import URLs from Column A of Tab
                       </label>
                       <select
                         value={selectedSourceTab}
                         onChange={(e) => setSelectedSourceTab(e.target.value)}
-                        className="mt-1 w-full rounded-md border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900"
+                        className="mt-1 w-full rounded-md border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                       >
                         {meta.tabs.map((t) => (
                           <option key={t.sheetId} value={t.title}>
@@ -333,14 +333,14 @@ export const ImportSheetModal: React.FC<ImportSheetModalProps> = ({
                       </select>
                     </div>
                     <div>
-                      <label className="block text-xs font-medium text-slate-700">
+                      <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
                         Master Working Tab
                       </label>
                       <input
                         type="text"
                         value={selectedWorkingTab}
                         onChange={(e) => setSelectedWorkingTab(e.target.value)}
-                        className="mt-1 w-full rounded-md border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900"
+                        className="mt-1 w-full rounded-md border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                       />
                     </div>
                   </div>
@@ -349,7 +349,7 @@ export const ImportSheetModal: React.FC<ImportSheetModalProps> = ({
                       type="button"
                       disabled={busy}
                       onClick={handleConnectOnly}
-                      className="rounded-md border border-slate-200 bg-white px-4 py-2 text-sm font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap"
+                      className="rounded-md border border-slate-200 bg-white px-4 py-2 text-sm font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700 whitespace-nowrap"
                     >
                       Connect Sheet Only
                     </button>
@@ -365,8 +365,8 @@ export const ImportSheetModal: React.FC<ImportSheetModalProps> = ({
                 </div>
               )}
 
-              <div className="border-t border-slate-200 pt-4">
-                <label className="block text-xs font-medium text-slate-700">
+              <div className="border-t border-slate-200 pt-4 dark:border-slate-800">
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
                   Or Create a New Agency Google Sheet
                 </label>
                 <div className="mt-1.5 flex gap-2">
@@ -374,13 +374,13 @@ export const ImportSheetModal: React.FC<ImportSheetModalProps> = ({
                     type="text"
                     value={newSheetTitle}
                     onChange={(e) => setNewSheetTitle(e.target.value)}
-                    className="flex-1 rounded-md border border-slate-200 px-3 py-2 text-sm text-slate-900"
+                    className="flex-1 rounded-md border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                   />
                   <button
                     type="button"
                     disabled={busy}
                     onClick={handleCreateNewSheet}
-                    className="inline-flex items-center gap-1.5 rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap"
+                    className="inline-flex items-center gap-1.5 rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800 disabled:opacity-50 dark:bg-slate-100 dark:text-slate-900 dark:hover:bg-white whitespace-nowrap"
                   >
                     <Plus className="h-4 w-4" />
                     Create Sheet
@@ -392,13 +392,13 @@ export const ImportSheetModal: React.FC<ImportSheetModalProps> = ({
 
           {activeTab === 'file' && (
             <div className="space-y-4">
-              <div className="rounded-md border border-dashed border-slate-300 bg-slate-50 p-8 text-center">
-                <FileSpreadsheet className="mx-auto h-8 w-8 text-slate-400" />
-                <p className="mt-2 text-sm font-medium text-slate-900">
+              <div className="rounded-md border border-dashed border-slate-300 bg-slate-50 p-8 text-center dark:border-slate-700 dark:bg-slate-800/50">
+                <FileSpreadsheet className="mx-auto h-8 w-8 text-slate-400 dark:text-slate-500" />
+                <p className="mt-2 text-sm font-medium text-slate-900 dark:text-slate-100">
                   Upload .xlsx, .xls, or .csv file
                 </p>
-                <p className="mt-1 text-xs text-slate-500">
-                  Reads Website URLs plus optional Category/Categories (comma-separated), Country, DA, and Traffic columns. Duplicate domains merge categories automatically.
+                <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                  Reads Website URLs plus optional Category/Categories (comma-separated), Country, DA, PA, and Traffic columns. Duplicate domains merge categories automatically.
                 </p>
                 <label className="mt-4 inline-flex cursor-pointer items-center gap-2 rounded-md bg-blue-700 px-4 py-2 text-sm font-medium text-white hover:bg-blue-800">
                   <Upload className="h-4 w-4" />
@@ -417,7 +417,7 @@ export const ImportSheetModal: React.FC<ImportSheetModalProps> = ({
 
           {activeTab === 'paste' && (
             <div className="space-y-3">
-              <label className="block text-xs font-medium text-slate-700">
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
                 Paste Website URLs (one per line)
               </label>
               <textarea
@@ -425,7 +425,7 @@ export const ImportSheetModal: React.FC<ImportSheetModalProps> = ({
                 value={pastedText}
                 onChange={(e) => setPastedText(e.target.value)}
                 placeholder={'https://www.exampleblog.es\nmarketingdigital.es\nrevista-tech.com'}
-                className="w-full rounded-md border border-slate-200 p-3 font-mono-tabular text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-700 focus:outline-none"
+                className="w-full rounded-md border border-slate-200 bg-white p-3 font-mono-tabular text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-700 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-500 dark:focus:border-blue-500"
               />
               <div className="flex justify-end">
                 <button
@@ -441,10 +441,10 @@ export const ImportSheetModal: React.FC<ImportSheetModalProps> = ({
           )}
 
           {statusMsg && (
-            <p className="mt-4 text-xs font-medium text-emerald-700">{statusMsg}</p>
+            <p className="mt-4 text-xs font-medium text-emerald-700 dark:text-emerald-400">{statusMsg}</p>
           )}
           {errorMsg && (
-            <p className="mt-4 text-xs font-medium text-rose-700">{errorMsg}</p>
+            <p className="mt-4 text-xs font-medium text-rose-700 dark:text-rose-400">{errorMsg}</p>
           )}
         </div>
       </div>

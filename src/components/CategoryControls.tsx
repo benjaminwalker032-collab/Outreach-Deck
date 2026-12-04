@@ -24,12 +24,12 @@ export const CategoryTags: React.FC<CategoryTagsProps> = ({
   if (cats.length === 0) {
     return (
       <div className="flex flex-wrap items-center gap-1">
-        <span className="text-xs text-amber-700">Unknown</span>
+        <span className="text-xs text-amber-700 dark:text-amber-400">Unknown</span>
         {onEditClick && (
           <button
             type="button"
             onClick={onEditClick}
-            className="inline-flex items-center rounded border border-dashed border-slate-300 px-1.5 py-0.5 text-[10px] font-medium text-slate-600 hover:border-blue-600 hover:text-blue-700"
+            className="inline-flex items-center rounded border border-dashed border-slate-300 px-1.5 py-0.5 text-[10px] font-medium text-slate-600 hover:border-blue-600 hover:text-blue-700 dark:border-slate-700 dark:text-slate-400 dark:hover:border-blue-500 dark:hover:text-blue-400"
             title="Add categories"
           >
             + Add
@@ -49,8 +49,8 @@ export const CategoryTags: React.FC<CategoryTagsProps> = ({
           key={cat}
           className={`inline-flex items-center rounded border px-1.5 py-0.5 text-[11px] font-medium leading-tight whitespace-nowrap ${
             idx === 0
-              ? 'border-blue-200 bg-blue-50 text-blue-800'
-              : 'border-slate-200 bg-slate-100 text-slate-700'
+              ? 'border-blue-200 bg-blue-50 text-blue-800 dark:border-blue-800/80 dark:bg-blue-950/50 dark:text-blue-300'
+              : 'border-slate-200 bg-slate-100 text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300'
           }`}
           title={idx === 0 ? `Primary Category: ${cat}` : `Secondary Category: ${cat}`}
         >
@@ -59,7 +59,7 @@ export const CategoryTags: React.FC<CategoryTagsProps> = ({
       ))}
       {overflowCount > 0 && (
         <span
-          className="inline-flex items-center rounded border border-slate-200 bg-white px-1.5 py-0.5 text-[11px] font-medium text-slate-500"
+          className="inline-flex items-center rounded border border-slate-200 bg-white px-1.5 py-0.5 text-[11px] font-medium text-slate-500 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-400"
           title={cats.slice(maxVisible).join(', ')}
         >
           +{overflowCount}
@@ -69,7 +69,7 @@ export const CategoryTags: React.FC<CategoryTagsProps> = ({
         <button
           type="button"
           onClick={onEditClick}
-          className="inline-flex items-center rounded border border-transparent px-1 py-0.5 text-[10px] font-medium text-slate-400 hover:border-slate-200 hover:bg-slate-50 hover:text-blue-700"
+          className="inline-flex items-center rounded border border-transparent px-1 py-0.5 text-[10px] font-medium text-slate-400 hover:border-slate-200 hover:bg-slate-50 hover:text-blue-700 dark:text-slate-500 dark:hover:border-slate-700 dark:hover:bg-slate-800 dark:hover:text-blue-400"
           title="Edit categories"
           aria-label="Edit categories"
         >
@@ -155,8 +155,8 @@ export const MultiCategoryFilter: React.FC<MultiCategoryFilterProps> = ({
         onClick={() => setOpen((v) => !v)}
         className={`flex w-full items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-xs transition-colors whitespace-nowrap ${
           selectedCategories.length > 0
-            ? 'border-blue-600 bg-blue-50 font-medium text-blue-800'
-            : 'border-slate-200 bg-white text-slate-800 hover:bg-slate-50'
+            ? 'border-blue-600 bg-blue-50 font-medium text-blue-800 dark:border-blue-500 dark:bg-blue-950/60 dark:text-blue-300'
+            : 'border-slate-200 bg-white text-slate-800 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200 dark:hover:bg-slate-800'
         }`}
         aria-expanded={open}
         aria-label="Filter by categories"
@@ -173,16 +173,16 @@ export const MultiCategoryFilter: React.FC<MultiCategoryFilterProps> = ({
       </button>
 
       {open && (
-        <div className="absolute right-0 z-40 mt-1.5 w-72 rounded-lg border border-slate-200 bg-white p-3 shadow-lg">
-          <div className="flex items-center justify-between gap-2 border-b border-slate-100 pb-2">
-            <div className="flex items-center gap-1 rounded border border-slate-200 bg-slate-50 p-0.5 text-[11px]">
+        <div className="absolute right-0 z-40 mt-1.5 w-72 rounded-lg border border-slate-200 bg-white p-3 shadow-lg dark:border-slate-700 dark:bg-slate-900">
+          <div className="flex items-center justify-between gap-2 border-b border-slate-100 pb-2 dark:border-slate-800">
+            <div className="flex items-center gap-1 rounded border border-slate-200 bg-slate-50 p-0.5 text-[11px] dark:border-slate-700 dark:bg-slate-800">
               <button
                 type="button"
                 onClick={() => onChangeMatchMode('any')}
                 className={`rounded px-2 py-0.5 font-medium ${
                   matchMode === 'any'
-                    ? 'bg-white text-slate-900 shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
+                    ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-700 dark:text-slate-100'
+                    : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
                 }`}
               >
                 Match ANY
@@ -192,8 +192,8 @@ export const MultiCategoryFilter: React.FC<MultiCategoryFilterProps> = ({
                 onClick={() => onChangeMatchMode('all')}
                 className={`rounded px-2 py-0.5 font-medium ${
                   matchMode === 'all'
-                    ? 'bg-white text-slate-900 shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
+                    ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-700 dark:text-slate-100'
+                    : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
                 }`}
               >
                 Match ALL
@@ -203,7 +203,7 @@ export const MultiCategoryFilter: React.FC<MultiCategoryFilterProps> = ({
               <button
                 type="button"
                 onClick={() => onChangeSelected([])}
-                className="text-[11px] font-medium text-rose-700 hover:underline"
+                className="text-[11px] font-medium text-rose-700 hover:underline dark:text-rose-400"
               >
                 Clear ({selectedCategories.length})
               </button>
@@ -215,7 +215,7 @@ export const MultiCategoryFilter: React.FC<MultiCategoryFilterProps> = ({
             value={filterText}
             onChange={(e) => setFilterText(e.target.value)}
             placeholder="Find category..."
-            className="mt-2 w-full rounded border border-slate-200 px-2.5 py-1 text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-700 focus:outline-none"
+            className="mt-2 w-full rounded border border-slate-200 bg-white px-2.5 py-1 text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-700 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-500 dark:focus:border-blue-500"
           />
 
           <div className="mt-2 max-h-56 space-y-0.5 overflow-y-auto pr-1">
@@ -226,7 +226,9 @@ export const MultiCategoryFilter: React.FC<MultiCategoryFilterProps> = ({
                 <label
                   key={cat}
                   className={`flex cursor-pointer items-center justify-between rounded px-2 py-1.5 text-xs ${
-                    checked ? 'bg-blue-50 text-blue-900' : 'text-slate-700 hover:bg-slate-50'
+                    checked
+                      ? 'bg-blue-50 text-blue-900 dark:bg-blue-950/60 dark:text-blue-200'
+                      : 'text-slate-700 hover:bg-slate-50 dark:text-slate-300 dark:hover:bg-slate-800'
                   }`}
                 >
                   <span className="flex items-center gap-2 truncate">
@@ -234,18 +236,18 @@ export const MultiCategoryFilter: React.FC<MultiCategoryFilterProps> = ({
                       type="checkbox"
                       checked={checked}
                       onChange={() => toggleCategory(cat)}
-                      className="h-3.5 w-3.5 rounded border-slate-300 text-blue-700 focus:ring-blue-600"
+                      className="h-3.5 w-3.5 rounded border-slate-300 bg-white text-blue-700 focus:ring-blue-600 dark:border-slate-600 dark:bg-slate-950"
                     />
                     <span className="truncate">{cat}</span>
                   </span>
-                  <span className="font-mono-tabular text-[11px] text-slate-400">
+                  <span className="font-mono-tabular text-[11px] text-slate-400 dark:text-slate-500">
                     {count}
                   </span>
                 </label>
               );
             })}
             {visibleOptions.length === 0 && (
-              <p className="py-3 text-center text-xs text-slate-400">
+              <p className="py-3 text-center text-xs text-slate-400 dark:text-slate-500">
                 No matching categories
               </p>
             )}
@@ -286,9 +288,9 @@ export const CategoryTagEditor: React.FC<CategoryTagEditorProps> = ({
 
   return (
     <div className="space-y-2.5">
-      <div className="flex min-h-[38px] flex-wrap items-center gap-1.5 rounded-md border border-slate-200 bg-slate-50/70 p-2">
+      <div className="flex min-h-[38px] flex-wrap items-center gap-1.5 rounded-md border border-slate-200 bg-slate-50/70 p-2 dark:border-slate-700 dark:bg-slate-800/60">
         {categories.length === 0 ? (
-          <span className="text-xs text-slate-400">
+          <span className="text-xs text-slate-400 dark:text-slate-500">
             No categories assigned yet (shows as Unknown). Add below.
           </span>
         ) : (
@@ -297,12 +299,12 @@ export const CategoryTagEditor: React.FC<CategoryTagEditorProps> = ({
               key={cat}
               className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-xs font-medium ${
                 idx === 0
-                  ? 'border-blue-200 bg-blue-50 text-blue-800'
-                  : 'border-slate-200 bg-white text-slate-800'
+                  ? 'border-blue-200 bg-blue-50 text-blue-800 dark:border-blue-800/80 dark:bg-blue-950/50 dark:text-blue-300'
+                  : 'border-slate-200 bg-white text-slate-800 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200'
               }`}
             >
               {idx === 0 && (
-                <span className="text-[10px] font-semibold uppercase text-blue-600">
+                <span className="text-[10px] font-semibold uppercase text-blue-600 dark:text-blue-400">
                   Primary:
                 </span>
               )}
@@ -310,7 +312,7 @@ export const CategoryTagEditor: React.FC<CategoryTagEditorProps> = ({
               <button
                 type="button"
                 onClick={() => removeCategory(cat)}
-                className="ml-0.5 rounded p-0.5 text-slate-400 hover:bg-slate-200/70 hover:text-rose-700"
+                className="ml-0.5 rounded p-0.5 text-slate-400 hover:bg-slate-200/70 hover:text-rose-700 dark:text-slate-500 dark:hover:bg-slate-700 dark:hover:text-rose-400"
                 aria-label={`Remove ${cat}`}
               >
                 <X className="h-3 w-3" />
@@ -332,13 +334,13 @@ export const CategoryTagEditor: React.FC<CategoryTagEditorProps> = ({
             }
           }}
           placeholder="Add category or comma-separated tags (e.g. Finance, SaaS)..."
-          className="flex-1 rounded-md border border-slate-200 px-3 py-1.5 text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-700 focus:outline-none"
+          className="flex-1 rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-700 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-500 dark:focus:border-blue-500"
         />
         <button
           type="button"
           onClick={() => addFromInput(inputVal)}
           disabled={!inputVal.trim()}
-          className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-50"
+          className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
         >
           <Plus className="h-3.5 w-3.5" />
           Add
@@ -352,7 +354,7 @@ export const CategoryTagEditor: React.FC<CategoryTagEditorProps> = ({
               key={suggestion}
               type="button"
               onClick={() => addFromInput(suggestion)}
-              className="rounded border border-slate-200 bg-white px-2 py-0.5 text-[11px] text-slate-600 hover:border-blue-300 hover:bg-blue-50 hover:text-blue-800"
+              className="rounded border border-slate-200 bg-white px-2 py-0.5 text-[11px] text-slate-600 hover:border-blue-300 hover:bg-blue-50 hover:text-blue-800 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:border-blue-700 dark:hover:bg-blue-950/60 dark:hover:text-blue-300"
             >
               + {suggestion}
             </button>

@@ -52,7 +52,7 @@ const UNCLEAR_OFFER_REGEX =
   /\b(around|approx(?:imately)?|roughly|about\s+[$€£¥₹]?\s*\d|starting\s+(?:at|from)|starts?\s+at|from\s+[$€£¥₹]\s*\d|at\s+least\s+[$€£¥₹]?\s*\d|up\s+to\s+[$€£¥₹]?\s*\d|depends?\s+on|depending\s+on|varies|subject\s+to\s+review|not\s+sure|maybe|might\s+be|estimate|estimated|tbd|plus\s+tax|plus\s+vat|\+\s*vat|\+\s*fee|excluding\s+(?:paypal\s+)?fees?)\b/i;
 
 const APPROVAL_CONDITIONS_REGEX =
-  /\b(no-?follow|no\s+follow|no-?index|no\s+index|rel\s*=\s*["']?sponsored|rel\s*=\s*["']?ugc|sponsored\s+(?:tag|label|disclosure|notice)|marked\s+as\s+sponsored|tagged\s+(?:as\s+)?sponsored|labeled\s+(?:as\s+)?sponsored|labelled\s+(?:as\s+)?sponsored|upfront|in\s+advance|pay\s+first|payment\s+first|before\s+(?:publishing|publication|posting|we\s+publish|going\s+live)|prepay|pre-?payment|temporary\s+link|(?:[1-9]|10|11)\s*months?\s+(?:only|retention|live|duration)|crypto\s+only|bitcoin\s+only|usdt\s+only|wire\s+(?:transfer\s+)?only|bank\s+transfer\s+only|no\s+paypal|cannot\s+(?:use|accept)\s+paypal|can't\s+(?:use|accept)\s+paypal|no\s+payoneer|extra\s+(?:charge|fee)\s+for\s+(?:do-?follow|dofollow|paypal)|writing\s+fee\s+extra)\b/i;
+  /\b(no-?follow|no\s+follow|no-?index|no\s+index|rel\s*=\s*["']?sponsored|rel\s*=\s*["']?ugc|sponsored\s+(?:tag|label|disclosure|notice)|marked\s+as\s+sponsored|tagged\s+(?:as\s+)?sponsored|labeled\s+(?:as\s+)?sponsored|labelled\s+(?:as\s+)?sponsored|upfront|in\s+advance|pay\s+first|payment\s+first|before\s+(?:publishing|publication|posting|we\s+publish|going\s+live)|prepay|pre-?payment|temporary\s+link|(?:[1-9]|10|11)\s*months?\s+(?:only|retention|live|duration)|crypto\s+only|bitcoin\s+only|usdt\s+only|wire\s+(?:transfer\s+)?only|bank\s+transfer\s+only|no\s+paypal|cannot\s+(?:use|accept)\s+paypal|can't\s+(?:use|accept)\s+paypal|no\s+payoneer|extra\s+(?:charge|fee)\s+for\s+(?:do-?follow|dofollow|paypal)|writing\s+fee\s+extra|if\s+(?:our\s+|my\s+|the\s+)?(?:manager|editor|editorial\s+team|team|admin|owner|client)\s+approves?|subject\s+to\s+(?:editorial\s+|manager\s+|team\s+)?approval|pending\s+(?:editorial\s+|manager\s+|team\s+)?approval|needs?\s+(?:editorial\s+|manager\s+|team\s+)?approval|only\s+if\s+approved)\b/i;
 
 export function evaluateCounterofferForAutoAccept(params: {
   subject: string;
@@ -436,3 +436,112 @@ export function classifyEmailReplyDeterministically(input: {
       : undefined,
   };
 }
+
+const SUBSTANTIVE_QUESTION_REGEX =
+  /\b(what\s+(?:niche|niches|topic|topics|url|site|website|client|content|anchor|anchors|link|links)|which\s+(?:niche|topic|url|client|website)|who\s+is\s+(?:the\s+)?client|can\s+you\s+(?:send|share)\s+(?:sample|the\s+article|the\s+topic|more\s+details|your\s+client)|are\s+(?:you|these)\s+(?:casino|gambling|cbd|crypto|adult)|do\s+you\s+accept\s+invoice|clarify|could\s+you\s+clarify|please\s+confirm\s+(?:if|whether))\b/i;
+
+export interface UncertaintyCheckResult {
+  isUncertain: boolean;
+  hasQuestionsOrUnrelatedInfo: boolean;
+  reason: string;
+}
+
+export function detectUncertainOrQuestionReply(params: {
+  subject: string;
+  bodyText: string;
+  extractedPrice: string;
+  extractedTerms?: string;
+  classification: ReplyCategory;
+  negotiationDecision?: NegotiationReplyDecision;
+  knownOfferPrices?: string[];
+}): UncertaintyCheckResult {
+  const {
+    subject,
+    bodyText,
+    extractedPrice,
+    extractedTerms = '',
+    classification,
+    negotiationDecision,
+    knownOfferPrices = [],
+  } = params;
+
+  if (classification === 'Out-of-Office' || classification === 'Bounced') {
+    return { isUncertain: false, hasQuestionsOrUnrelatedInfo: false, reason: '' };
+  }
+
+  const cleanBody = stripQuotedReplyText(bodyText);
+  const combined = `${subject}\n${cleanBody}`.trim();
+
+  if (UNRELATED_PRICE_REGEX.test(combined)) {
+    return {
+      isUncertain: true,
+      hasQuestionsOrUnrelatedInfo: true,
+      reason: 'Reply references unrelated ad/package pricing (e.g. banner, sidebar, monthly fee) instead of a guest post.',
+    };
+  }
+
+  if (APPROVAL_CONDITIONS_REGEX.test(`${combined}\n${extractedTerms}`)) {
+    return {
+      isUncertain: true,
+      hasQuestionsOrUnrelatedInfo: true,
+      reason: 'Reply includes non-standard conditions (e.g. nofollow, sponsored tag, upfront payment, short retention) requiring manual approval.',
+    };
+  }
+
+  const hasSubstantiveQuestion = SUBSTANTIVE_QUESTION_REGEX.test(combined);
+  if (
+    hasSubstantiveQuestion &&
+    negotiationDecision !== 'Accepted' &&
+    negotiationDecision !== 'Hard Declined' &&
+    negotiationDecision !== 'Rejected Offer' &&
+    !extractedPrice
+  ) {
+    return {
+      isUncertain: true,
+      hasQuestionsOrUnrelatedInfo: true,
+      reason: 'Webmaster asked clarifying questions about client, topics, or terms without a clear offer or acceptance.',
+    };
+  }
+
+  if (extractedPrice) {
+    const evalRes = evaluateCounterofferForAutoAccept({
+      subject,
+      bodyText,
+      extractedPrice,
+      extractedTerms,
+      classification,
+      negotiationDecision,
+      knownOfferPrices,
+    });
+    if (evalRes.hasUnrelatedPrices || evalRes.requiresAdditionalApproval) {
+      return {
+        isUncertain: true,
+        hasQuestionsOrUnrelatedInfo: true,
+        reason: evalRes.holdReason,
+      };
+    }
+    if (evalRes.isUnclearOffer && negotiationDecision !== 'Too Low / Better Offer Requested') {
+      return {
+        isUncertain: true,
+        hasQuestionsOrUnrelatedInfo: false,
+        reason: evalRes.holdReason,
+      };
+    }
+  }
+
+  if (
+    negotiationDecision === 'Other' &&
+    classification !== 'Declined' &&
+    !TOO_LOW_OR_BETTER_OFFER_REGEX.test(combined) &&
+    !REJECTED_OFFER_REGEX.test(combined)
+  ) {
+    return {
+      isUncertain: true,
+      hasQuestionsOrUnrelatedInfo: hasSubstantiveQuestion || combined.includes('?'),
+      reason: 'Reply intent is unclear or ambiguous — manual user review required.',
+    };
+  }
+
+  return { isUncertain: false, hasQuestionsOrUnrelatedInfo: false, reason: '' };
+}
+

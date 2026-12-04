@@ -122,6 +122,34 @@ app.post('/api/outreach/generate-draft', async (req, res) => {
     const categories = Array.isArray(req.body?.categories)
       ? req.body.categories.filter((c: unknown): c is string => typeof c === 'string').slice(0, 20)
       : [];
+    const allowedEmailTypes = new Set([
+      'initial',
+      'stage1',
+      'stage2',
+      'stage3',
+      'deal_confirmation',
+      'followup',
+      'reply',
+    ]);
+    const emailType = allowedEmailTypes.has(req.body?.emailType)
+      ? req.body.emailType
+      : 'initial';
+    const conversationHistory = Array.isArray(req.body?.conversationHistory)
+      ? req.body.conversationHistory
+          .filter(
+            (h: unknown): h is {
+              direction: string;
+              stageLabel?: string;
+              subject?: string;
+              body: string;
+              timestampPKT?: string;
+            } =>
+              Boolean(h) &&
+              typeof h === 'object' &&
+              typeof (h as { body?: unknown }).body === 'string'
+          )
+          .slice(-8)
+      : undefined;
 
     const result = await generateOutreachDraftWithGemini({
       domainName,
@@ -136,6 +164,27 @@ app.post('/api/outreach/generate-draft', async (req, res) => {
       qualityAnalysis:
         typeof req.body?.qualityAnalysis === 'string' ? req.body.qualityAnalysis : undefined,
       language,
+      emailType,
+      templateSubject:
+        typeof req.body?.templateSubject === 'string' ? req.body.templateSubject : undefined,
+      templateBody:
+        typeof req.body?.templateBody === 'string' ? req.body.templateBody : undefined,
+      originalSubject:
+        typeof req.body?.originalSubject === 'string' ? req.body.originalSubject : undefined,
+      quotedPrice: typeof req.body?.quotedPrice === 'string' ? req.body.quotedPrice : undefined,
+      offerPrice: typeof req.body?.offerPrice === 'string' ? req.body.offerPrice : undefined,
+      stage1Offer: typeof req.body?.stage1Offer === 'string' ? req.body.stage1Offer : undefined,
+      stage2Offer: typeof req.body?.stage2Offer === 'string' ? req.body.stage2Offer : undefined,
+      dealPrice: typeof req.body?.dealPrice === 'string' ? req.body.dealPrice : undefined,
+      followUpNumber:
+        typeof req.body?.followUpNumber === 'number' ? req.body.followUpNumber : undefined,
+      lastReplyText:
+        typeof req.body?.lastReplyText === 'string' ? req.body.lastReplyText : undefined,
+      replyAnalysisSummary:
+        typeof req.body?.replyAnalysisSummary === 'string'
+          ? req.body.replyAnalysisSummary
+          : undefined,
+      conversationHistory,
       senderName:
         typeof req.body?.senderName === 'string' && req.body.senderName.trim()
           ? req.body.senderName.trim()

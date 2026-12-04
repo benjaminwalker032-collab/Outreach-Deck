@@ -1,10 +1,16 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
 
 @layer base {
   :root {
     --font-display: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
     --font-sans: "DM Sans", -apple-system, BlinkMacSystemFont, sans-serif;
     --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+    color-scheme: light;
+  }
+
+  html.dark {
+    color-scheme: dark;
   }
 
   body {
@@ -12,6 +18,11 @@
     background-color: #f8fafc;
     color: #0f172a;
     margin: 0;
+  }
+
+  html.dark body {
+    background-color: #020617;
+    color: #f1f5f9;
   }
 
   h1, h2, h3, h4, .font-display {
@@ -60,6 +71,17 @@
 .gsi-material-button:hover {
   background-color: #f8fafc;
   border-color: #94a3b8;
+}
+
+html.dark .gsi-material-button {
+  background-color: #0f172a;
+  border-color: #334155;
+  color: #f1f5f9;
+}
+
+html.dark .gsi-material-button:hover {
+  background-color: #1e293b;
+  border-color: #475569;
 }
 
 .gsi-material-button:focus-visible {

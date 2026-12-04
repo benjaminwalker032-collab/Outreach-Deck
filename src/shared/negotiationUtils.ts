@@ -541,3 +541,103 @@ export function evaluateStage3Offer(
   };
 }
 
+export interface Stage1CounterofferComparison {
+  valid: boolean;
+  counterAmount: number | null;
+  stage2Amount: number | null;
+  counterCurrency: string;
+  stage2Currency: string;
+  currencyMismatch: boolean;
+  decision: 'accept_counteroffer' | 'proceed_to_stage2' | 'manual_review';
+  reason: string;
+}
+
+function detectExplicitCurrencyTag(raw: string): string {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return '';
+  for (const sym of CURRENCY_SYMBOLS) {
+    if (trimmed.includes(sym)) {
+      if (sym === '$') return 'USD';
+      if (sym === '€') return 'EUR';
+      if (sym === '£') return 'GBP';
+      if (sym === '¥') return 'JPY';
+      if (sym === '₹') return 'INR';
+      return sym;
+    }
+  }
+  const upper = trimmed.toUpperCase();
+  for (const code of CURRENCY_CODES) {
+    const regex = new RegExp(`(?:^|[^A-Z])${code}(?:$|[^A-Z])`);
+    if (regex.test(upper)) {
+      return code;
+    }
+  }
+  return '';
+}
+
+export function compareCounterofferToStage2(
+  counterofferPrice: string,
+  stage2OfferPrice: string
+): Stage1CounterofferComparison {
+  const counterAmount = parseNumericAmount(counterofferPrice);
+  const stage2Amount = parseNumericAmount(stage2OfferPrice);
+  const counterCurrency = detectExplicitCurrencyTag(counterofferPrice);
+  const stage2Currency = detectExplicitCurrencyTag(stage2OfferPrice);
+
+  if (counterAmount === null || stage2Amount === null) {
+    return {
+      valid: false,
+      counterAmount,
+      stage2Amount,
+      counterCurrency,
+      stage2Currency,
+      currencyMismatch: false,
+      decision: 'manual_review',
+      reason: 'Missing or invalid numeric counteroffer or Stage 2 price.',
+    };
+  }
+
+  const currencyMismatch =
+    Boolean(counterCurrency) &&
+    Boolean(stage2Currency) &&
+    counterCurrency !== stage2Currency;
+
+  if (currencyMismatch) {
+    return {
+      valid: true,
+      counterAmount,
+      stage2Amount,
+      counterCurrency,
+      stage2Currency,
+      currencyMismatch: true,
+      decision: 'manual_review',
+      reason: `Currency mismatch between counteroffer (${counterofferPrice}) and Stage 2 price (${stage2OfferPrice}) — manual review required.`,
+    };
+  }
+
+  if (counterAmount < stage2Amount) {
+    return {
+      valid: true,
+      counterAmount,
+      stage2Amount,
+      counterCurrency,
+      stage2Currency,
+      currencyMismatch: false,
+      decision: 'accept_counteroffer',
+      reason: `Counteroffer (${counterofferPrice}) is lower than Stage 2 offer (${stage2OfferPrice}).`,
+    };
+  }
+
+  return {
+    valid: true,
+    counterAmount,
+    stage2Amount,
+    counterCurrency,
+    stage2Currency,
+    currencyMismatch: false,
+    decision: 'proceed_to_stage2',
+    reason: `Counteroffer (${counterofferPrice}) is equal to or higher than Stage 2 offer (${stage2OfferPrice}) — proceeding to Stage 2.`,
+  };
+}
+
+

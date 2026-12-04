@@ -124,6 +124,7 @@ export interface WebsiteRow {
   category: string;
   categories?: string[];
   da?: number | null;
+  pa?: number | null;
   monthlyTraffic?: number | null;
   contactEmail: string;
   secondaryEmails: string;
@@ -212,9 +213,13 @@ export interface OutreachDraft {
   threadId?: string;
   replyMessageId?: string;
   isEdited?: boolean;
+  isGeminiGenerated?: boolean;
   suggestionKind?: 'negotiation' | 'followup' | 'reply';
-  approvalStatus: 'Pending Approval' | 'Approved' | 'Skipped' | 'Sent' | 'Failed';
+  approvalStatus: 'Draft' | 'Pending Approval' | 'Approved' | 'Skipped' | 'Sent' | 'Failed';
+  queuedForAutoSend?: boolean;
+  scheduledSendAtMs?: number;
   scheduledForPKT?: string;
+  sendAttempts?: number;
   errorReason?: string;
   createdAtPKT: string;
 }
@@ -271,6 +276,20 @@ export interface GmailReplyItem {
   translatedSubjectEn?: string;
   translatedBodyEn?: string;
   replyAnalysisSummary?: string;
+  negotiationDecision?: string;
+  isUncertain?: boolean;
+  requiresManualReview?: boolean;
+  manualReviewReason?: string;
+  hasQuestionsOrUnrelatedInfo?: boolean;
+  agreesToTerms?: boolean;
+  recommendedNextStage?:
+    | 'stage_1'
+    | 'stage_2'
+    | 'stage_3'
+    | 'deal_confirmation'
+    | 'reply_rates'
+    | 'manual_review'
+    | 'none';
 }
 
 export interface SheetConfig {
@@ -283,6 +302,8 @@ export interface SheetConfig {
   finalResultsTabName: string;
   activityLogTabName: string;
   lastSyncedPKT: string;
+  lastSyncStatus?: 'idle' | 'syncing' | 'synced' | 'error';
+  lastSyncError?: string;
 }
 
 export interface OutreachSettings {
@@ -366,42 +387,35 @@ export interface FinalReportData {
 }
 
 export const SHEET_MASTER_HEADERS = [
-  'No.',
-  'Website URL',
   'Domain Name',
+  'DA',
+  'PA',
+  'Traffic',
   'Country',
-  'Category',
-  'Contact Email',
   'Research Status',
-  'Email Sent Date',
+  'Contact Email',
   'Email Status',
-  'Remarks',
+  'Sent Date',
   'Reply Status',
   'Quoted Price',
-  'Terms Offered',
-  'Next Follow-Up Date',
-  'Secondary Emails',
-  'Language',
-  'Gmail Thread ID',
-  'Follow-Up Count',
-  'Sender Account',
+  'Stage 1 (20%)',
+  'Stage 2 (35%)',
+  'Stage 3 / Counter',
+  'Negotiation',
   'Final Price',
-  'Negotiation Stage',
-  'Stage 1 Offer',
-  'Stage 2 Offer',
-  'Publisher Counteroffer',
-  'Negotiation Response',
-  'Negotiation Status',
-  'Stage 3 Quoted Rate',
-  'Payment & Backlink Terms',
-  'Deal Confirmed Date',
+  'Deal Terms',
+  'Remarks',
+  'Categories',
 ] as const;
 
 export const FINAL_RESULTS_HEADERS = [
   'Website URL',
   'Domain Name',
   'Country',
-  'Quoted Price',
+  'DA',
+  'PA',
+  'Traffic',
   'Final Price',
+  'Quoted Price',
   'Category',
 ] as const;

@@ -12,10 +12,14 @@ import {
 import {
   applyStage1Or2AcceptanceSafeguard,
   classifyEmailReplyDeterministically as classifyEmailReplyFallback,
+  detectUncertainOrQuestionReply,
   evaluateCounterofferForAutoAccept,
   type NegotiationReplyDecision,
 } from '../src/shared/replyClassifier.ts';
-import { resolveWebsiteGreetingName } from '../src/shared/negotiationUtils.ts';
+import {
+  formatThreadReplySubject,
+  resolveWebsiteGreetingName,
+} from '../src/shared/negotiationUtils.ts';
 
 import type {
   FitScore,
@@ -920,6 +924,19 @@ export interface ReplyClassificationResult {
   replyAnalysisSummary?: string;
   counterofferAutoAcceptEligible?: boolean;
   counterofferHoldReason?: string;
+  isUncertain?: boolean;
+  requiresManualReview?: boolean;
+  manualReviewReason?: string;
+  hasQuestionsOrUnrelatedInfo?: boolean;
+  agreesToTerms?: boolean;
+  recommendedNextStage?:
+    | 'stage_1'
+    | 'stage_2'
+    | 'stage_3'
+    | 'deal_confirmation'
+    | 'reply_rates'
+    | 'manual_review'
+    | 'none';
 }
 
 export async function classifyEmailReplyWithGemini(
@@ -943,14 +960,14 @@ export async function classifyEmailReplyWithGemini(
    - "Too Low / Better Offer Requested": Publisher refuses to discount or asks for higher budget without quoting a workable discounted rate.
    - "Rejected Offer": Publisher declines negotiating further at discounted rates.
    - "Hard Declined": Publisher opts out completely or says they do not accept guest posts at all.
-   - "Other": Out-of-Office, Bounced, or unclear.`
+   - "Other": Out-of-Office, Bounced, clarifying questions, or unclear intent.`
       : `\n4. negotiationDecision (we sent Stage ${input.negotiationContext.stage} offer of ${input.negotiationContext.offerSent} against original quote ${input.negotiationContext.quotedPrice}):
-   - "Accepted": Publisher clearly agrees to our offered price (${input.negotiationContext.offerSent}), even if they repeat the accepted amount (e.g., "Yes, ${input.negotiationContext.offerSent} works", "Ok ${input.negotiationContext.offerSent}", "Deal, send the article") or quote a rate <= ${input.negotiationContext.offerSent}. Do NOT mark "Accepted" if they ask for a higher price than ${input.negotiationContext.offerSent}.
+   - "Accepted": Publisher clearly agrees to our offered price (${input.negotiationContext.offerSent}), even if they repeat the accepted amount (e.g., "Yes, ${input.negotiationContext.offerSent} works", "Ok ${input.negotiationContext.offerSent}", "Deal, send the article") or quote a rate <= ${input.negotiationContext.offerSent}. Do NOT mark "Accepted" if they ask for a higher price than ${input.negotiationContext.offerSent} or ask unresolved questions.
    - "Counteroffer": Publisher proposes a specific counteroffer amount higher than ${input.negotiationContext.offerSent}.
    - "Too Low / Better Offer Requested": Publisher says the offer is too low, asks for our best possible offer, or asks to negotiate a better price.
    - "Rejected Offer": Publisher rejects the offered rate without opting out of guest posts altogether.
    - "Hard Declined": Publisher opts out completely or says they do not accept guest posts at all.
-   - "Other": Out-of-Office, Bounced, or unclear.`
+   - "Other": Out-of-Office, Bounced, clarifying questions, or unclear intent.`
     : '';
 
   const systemInstruction = `You analyze, translate, and classify publisher email replies to guest-post outreach in any language (including English, Spanish, French, German, Italian, Portuguese, etc.).
@@ -963,9 +980,9 @@ CLASSIFICATION & EXTRACTION RULES:
    - Use "Bounced" for delivery failure / mailer-daemon / address not found / 550 notices.
    - Use "Out-of-Office" for auto-responders / vacation replies.
    - Use "Price Quoted" if the publisher mentions a specific fee, rate, counteroffer, or price (e.g. 80 EUR, $120, 150€).
-   - Use "Interested" if they invite a proposal, accept an offer, or ask to negotiate without quoting a specific number.
+   - Use "Interested" if they invite a proposal, accept an offer, ask questions, or ask to negotiate without quoting a specific number.
    - Use "Declined" if they reject the offer, say no, or ask not to be contacted.
-2. extractedPrice: ONLY copy the exact single price/currency explicitly written in the reply (e.g., "€80", "$150", "100 EUR"). If no price is mentioned, return "".
+2. extractedPrice: ONLY copy the exact single price/currency explicitly written in the reply (e.g., "€80", "$150", "100 EUR"). If no clear single price is mentioned (or if range/unclear), return "" or the stated token.
 3. extractedTerms: ONLY summarize explicit publishing terms in English (e.g., "Do-follow, 1 link, tagged sponsored, PayPal, upfront payment"). If none mentioned, return "".${negInstructions}
 5. counterofferAutoAcceptEligible (boolean) & counterofferHoldReason (string):
    - Set counterofferAutoAcceptEligible = true ONLY when the publisher states a clear, unambiguous single counteroffer price specifically for publishing a guest post / article AND imposes NO non-standard conditions requiring manual approval.
@@ -974,7 +991,12 @@ CLASSIFICATION & EXTRACTION RULES:
      b) Unclear offer (e.g., price range like "$45-$60", approximate wording like "around/starting at", multiple conflicting prices, or depends on client/topic).
      c) Conditions requiring additional approval (e.g., nofollow link, rel=sponsored / tagged as sponsored, noindex, upfront/prepayment before live link, retention under 12 months, crypto/wire-only/no PayPal/Payoneer, or extra fees).
      d) Reply does not contain a clear guest-post counteroffer price.
-6. replyAnalysisSummary: Write 1 concise factual sentence in English summarizing the webmaster's stance, quoted rate/terms, and recommended next step.`;
+6. isUncertain (boolean), requiresManualReview (boolean), hasQuestionsOrUnrelatedInfo (boolean), agreesToTerms (boolean), manualReviewReason (string):
+   - Mark isUncertain = true and requiresManualReview = true whenever the reply contains questions about client/topics/guidelines without clear pricing acceptance, unrelated ad pricing, conditional/ambiguous wording, or uncertain intent. NEVER guess or force an acceptance on unclear replies.
+   - agreesToTerms = true only when the publisher agrees to guest-post terms cleanly (no conflicting terms like nofollow/sponsored/prepay).
+7. recommendedNextStage:
+   - One of: "stage_1", "stage_2", "stage_3", "deal_confirmation", "reply_rates", "manual_review", "none".
+8. replyAnalysisSummary: Write 1 concise factual sentence in English summarizing the webmaster's stance, quoted rate/terms, and recommended next step (note that user review/approval is required before sending).`;
 
   try {
     const response = await ai.models.generateContent({
@@ -1030,6 +1052,31 @@ CLASSIFICATION & EXTRACTION RULES:
             counterofferHoldReason: {
               type: Type.STRING,
               description: 'Reason counteroffer requires manual review if ineligible, else empty string.',
+            },
+            isUncertain: {
+              type: Type.BOOLEAN,
+              description: 'True when intent is unclear, conditional, or ambiguous.',
+            },
+            requiresManualReview: {
+              type: Type.BOOLEAN,
+              description: 'True when human user review is recommended before advancing negotiation.',
+            },
+            manualReviewReason: {
+              type: Type.STRING,
+              description: 'Short explanation if requiresManualReview is true.',
+            },
+            hasQuestionsOrUnrelatedInfo: {
+              type: Type.BOOLEAN,
+              description: 'True if publisher asked non-price questions or quoted unrelated ad formats.',
+            },
+            agreesToTerms: {
+              type: Type.BOOLEAN,
+              description: 'True if publishing terms are acceptable without conflicting restrictions.',
+            },
+            recommendedNextStage: {
+              type: Type.STRING,
+              description:
+                'stage_1 | stage_2 | stage_3 | deal_confirmation | reply_rates | manual_review | none',
             },
             replyAnalysisSummary: {
               type: Type.STRING,
@@ -1118,6 +1165,10 @@ CLASSIFICATION & EXTRACTION RULES:
       });
     }
 
+    const knownOfferPrices = input.negotiationContext
+      ? [input.negotiationContext.quotedPrice, input.negotiationContext.offerSent]
+      : [];
+
     const detCounterEval = evaluateCounterofferForAutoAccept({
       subject: analysisSubject,
       bodyText: analysisBody,
@@ -1125,9 +1176,17 @@ CLASSIFICATION & EXTRACTION RULES:
       extractedTerms,
       classification,
       negotiationDecision,
-      knownOfferPrices: input.negotiationContext
-        ? [input.negotiationContext.quotedPrice, input.negotiationContext.offerSent]
-        : [],
+      knownOfferPrices,
+    });
+
+    const detUncertainty = detectUncertainOrQuestionReply({
+      subject: analysisSubject,
+      bodyText: analysisBody,
+      extractedPrice,
+      extractedTerms,
+      classification,
+      negotiationDecision,
+      knownOfferPrices,
     });
 
     const modelEligible =
@@ -1137,13 +1196,53 @@ CLASSIFICATION & EXTRACTION RULES:
     const counterofferAutoAcceptEligible =
       Boolean(extractedPrice) &&
       detCounterEval.isClearGuestPostCounteroffer &&
-      modelEligible;
+      modelEligible &&
+      !detUncertainty.hasQuestionsOrUnrelatedInfo;
 
     const counterofferHoldReason = !counterofferAutoAcceptEligible
       ? detCounterEval.holdReason ||
         (parsed.counterofferHoldReason || '').trim() ||
+        detUncertainty.reason ||
         'Manual review required before accepting offer.'
       : '';
+
+    const hasQuestionsOrUnrelatedInfo =
+      Boolean(parsed.hasQuestionsOrUnrelatedInfo) || detUncertainty.hasQuestionsOrUnrelatedInfo;
+    const isUncertain =
+      detUncertainty.isUncertain ||
+      (Boolean(parsed.isUncertain) &&
+        negotiationDecision !== 'Accepted' &&
+        negotiationDecision !== 'Hard Declined' &&
+        !counterofferAutoAcceptEligible);
+    const requiresManualReview =
+      isUncertain ||
+      (Boolean(parsed.requiresManualReview) &&
+        negotiationDecision !== 'Accepted' &&
+        negotiationDecision !== 'Hard Declined' &&
+        !counterofferAutoAcceptEligible);
+    const manualReviewReason = requiresManualReview
+      ? detUncertainty.reason ||
+        (parsed.manualReviewReason || '').trim() ||
+        counterofferHoldReason ||
+        'Manual review required before deciding next step.'
+      : '';
+
+    const validNextStages = [
+      'stage_1',
+      'stage_2',
+      'stage_3',
+      'deal_confirmation',
+      'reply_rates',
+      'manual_review',
+      'none',
+    ] as const;
+    const rawRec = parsed.recommendedNextStage;
+    const recommendedNextStage: ReplyClassificationResult['recommendedNextStage'] =
+      requiresManualReview
+        ? 'manual_review'
+        : validNextStages.includes(rawRec as (typeof validNextStages)[number])
+          ? (rawRec as ReplyClassificationResult['recommendedNextStage'])
+          : undefined;
 
     return {
       classification,
@@ -1156,11 +1255,29 @@ CLASSIFICATION & EXTRACTION RULES:
       replyAnalysisSummary: (parsed.replyAnalysisSummary || '').trim() || undefined,
       counterofferAutoAcceptEligible,
       counterofferHoldReason: counterofferHoldReason || undefined,
+      isUncertain,
+      requiresManualReview,
+      manualReviewReason: manualReviewReason || undefined,
+      hasQuestionsOrUnrelatedInfo,
+      agreesToTerms:
+        parsed.agreesToTerms === undefined
+          ? !detCounterEval.requiresAdditionalApproval
+          : Boolean(parsed.agreesToTerms),
+      recommendedNextStage,
     };
   } catch (err) {
     throwMappedGeminiError(err);
   }
 }
+
+export type DraftEmailType =
+  | 'initial'
+  | 'stage1'
+  | 'stage2'
+  | 'stage3'
+  | 'deal_confirmation'
+  | 'followup'
+  | 'reply';
 
 export interface GenerateOutreachDraftInput {
   domainName: string;
@@ -1171,6 +1288,25 @@ export interface GenerateOutreachDraftInput {
   aiOverview?: string;
   qualityAnalysis?: string;
   language?: 'en' | 'es';
+  emailType?: DraftEmailType;
+  templateSubject?: string;
+  templateBody?: string;
+  originalSubject?: string;
+  quotedPrice?: string;
+  offerPrice?: string;
+  stage1Offer?: string;
+  stage2Offer?: string;
+  dealPrice?: string;
+  followUpNumber?: number;
+  lastReplyText?: string;
+  replyAnalysisSummary?: string;
+  conversationHistory?: Array<{
+    direction: string;
+    stageLabel?: string;
+    subject?: string;
+    body: string;
+    timestampPKT?: string;
+  }>;
   senderName: string;
   senderCompany: string;
   senderEmail?: string;
@@ -1188,6 +1324,7 @@ export async function generateOutreachDraftWithGemini(
   }
 
   const selectedModel = normalizeGeminiModel(input.model);
+  const emailType: DraftEmailType = input.emailType || 'initial';
   const greetingTarget = resolveWebsiteGreetingName(input.siteName, input.domainName);
   const hasRealWebsiteName = greetingTarget !== 'there';
   const greetingInstruction = hasRealWebsiteName
@@ -1199,7 +1336,25 @@ export async function generateOutreachDraftWithGemini(
       ? input.categories.join(', ')
       : 'editorial publishing';
 
-  const systemInstruction = `You write concise, natural, high-converting B2B guest post & editorial collaboration outreach emails in English.
+  const historySummary = (input.conversationHistory || [])
+    .slice(-6)
+    .map(
+      (h, idx) =>
+        `[${idx + 1}] ${h.direction}${h.stageLabel ? ` (${h.stageLabel})` : ''}${
+          h.timestampPKT ? ` at ${h.timestampPKT}` : ''
+        } | Subject: ${h.subject || '(none)'}\n${(h.body || '').slice(0, 600)}`
+    )
+    .join('\n---\n');
+
+  let systemInstruction = '';
+  let prompt = '';
+
+  if (emailType === 'initial') {
+    const templateGuidance = input.templateBody?.trim()
+      ? `\nFollow the structure and tone of this latest saved Settings template while personalizing naturally:\nTemplate Subject: ${input.templateSubject || ''}\nTemplate Body:\n${input.templateBody}`
+      : '';
+
+    systemInstruction = `You write concise, natural, high-converting B2B guest post & editorial collaboration outreach emails in English.
 Requirements:
 - ALWAYS write the entire subject and body in English.
 - ${greetingInstruction}
@@ -1212,9 +1367,9 @@ Requirements:
   4. Payment via PayPal or Payoneer
 - Sign off with "${input.senderName}"${input.senderCompany ? ` (${input.senderCompany})` : ''}${input.senderEmail ? ` and ${input.senderEmail}` : ''}.
 - Include a brief one-line B2B opt-out instruction (reply "Opt out").
-- Keep the email concise (under 180 words) and return valid JSON with "subject" and "body".`;
+- Keep the email concise (under 180 words) and return valid JSON with "subject" and "body".${templateGuidance}`;
 
-  const prompt = `Generate a personalized English outreach email for:
+    prompt = `Generate a personalized English outreach email for:
 Domain: ${input.domainName}
 Website Name: ${hasRealWebsiteName ? greetingTarget : 'Unavailable (use generic greeting)'}
 URL: ${input.websiteUrl}
@@ -1222,6 +1377,59 @@ Country: ${input.country || 'Unknown'}
 Verified Categories: ${nicheList}
 Site Summary: ${input.aiOverview || 'Not available'}
 Quality Context: ${input.qualityAnalysis || 'Not available'}`;
+  } else {
+    const stageInstructionMap: Record<Exclude<DraftEmailType, 'initial'>, string> = {
+      stage1: `Stage 1 Negotiation Email: Propose the calculated Stage 1 offer of ${input.offerPrice || input.stage1Offer || '(configured rate)'} against the publisher's quote (${input.quotedPrice || 'N/A'}), emphasize long-term ongoing guest-post collaboration across client campaigns, and follow the saved Stage 1 template faithfully.`,
+      stage2: `Stage 2 Negotiation Email: Propose the calculated Stage 2 offer of ${input.offerPrice || input.stage2Offer || '(configured rate)'} per post (improved from Stage 1 ${input.stage1Offer || 'N/A'} against original quote ${input.quotedPrice || 'N/A'}), emphasize recurring orders and long-term collaboration, and follow the saved Stage 2 template faithfully.`,
+      stage3: `Stage 3 Best Discounted Rate Request: Do NOT state a higher fixed offer price. Politely ask the webmaster for their best possible discounted price, clearly emphasizing long-term cooperation and regular publishing orders, following the saved Stage 3 template faithfully.`,
+      deal_confirmation: `Deal Confirmation Email: Clearly confirm the mutually agreed rate of ${input.dealPrice || input.offerPrice || '(agreed rate)'} per post for a do-follow backlink on ${input.domainName}, PayPal or Payoneer payment upon live link publication, and ask for a sample guest post plus an alternative contact method like WhatsApp, following the saved Confirmation template faithfully.`,
+      followup: `Follow-Up #${input.followUpNumber || 1} Email: Politely follow up on the earlier guest post inquiry on ${input.domainName}, briefly reiterate the 4 requirements (do-follow backlinks, Google-indexed content, 12+ months live, PayPal or Payoneer), and include a brief opt-out line.`,
+      reply: `Contextual Thread Reply: Write a clear, polite English reply addressing the webmaster's latest message/questions/analysis (${input.replyAnalysisSummary || 'requesting rates and editorial guidelines'}), preserving any negotiation prices accurately without making unauthorized financial commitments.`,
+    };
+
+    const threadSubjectRule = input.originalSubject
+      ? `Preserve the email thread subject format "${formatThreadReplySubject(input.originalSubject, input.templateSubject || `Re: Collaboration — ${input.domainName}`)}".`
+      : `Write a concise, relevant English email subject.`;
+
+    systemInstruction = `You draft clear, polite B2B guest-post negotiation and reply emails in English for user review (never sent automatically).
+Requirements:
+- ALWAYS write 100% in English.
+- ${greetingInstruction}
+- ${threadSubjectRule}
+- Task for this draft: ${stageInstructionMap[emailType]}
+- NEVER change, omit, or invent pricing amounts; preserve the exact provided prices (${[
+      input.dealPrice && `Deal Price=${input.dealPrice}`,
+      input.offerPrice && `Offer Price=${input.offerPrice}`,
+      input.stage1Offer && `Stage 1=${input.stage1Offer}`,
+      input.stage2Offer && `Stage 2=${input.stage2Offer}`,
+      input.quotedPrice && `Original Quote=${input.quotedPrice}`,
+    ]
+      .filter(Boolean)
+      .join(', ') || 'None'}).
+- Sign off with "${input.senderName}"${input.senderCompany ? ` (${input.senderCompany})` : ''}.
+- Keep the draft concise, polite, and under 190 words. Return valid JSON with "subject" and "body".`;
+
+    prompt = `Draft Type: ${emailType}
+Domain: ${input.domainName}
+Website Name: ${hasRealWebsiteName ? greetingTarget : 'Unavailable (use generic greeting)'}
+Verified Categories: ${nicheList}
+Original Quoted Price: ${input.quotedPrice || 'N/A'}
+Stage 1 Offer: ${input.stage1Offer || 'N/A'}
+Stage 2 Offer: ${input.stage2Offer || 'N/A'}
+Target Offer / Deal Price: ${input.dealPrice || input.offerPrice || 'N/A'}
+
+Latest Saved Settings Template:
+Template Subject: ${input.templateSubject || '(default)'}
+Template Body:
+${input.templateBody || '(none provided)'}
+
+Latest Webmaster Reply / Analysis:
+${input.lastReplyText || 'N/A'}
+Analysis Summary: ${input.replyAnalysisSummary || 'N/A'}
+
+Recent Conversation History:
+${historySummary || 'No prior thread history provided.'}`;
+  }
 
   try {
     const response = await ai.models.generateContent({

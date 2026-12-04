@@ -6,11 +6,13 @@ import {
   FileText,
   Loader2,
   LogOut,
+  Moon,
   RefreshCw,
   RotateCcw,
   Save,
   ShieldCheck,
   Sparkles,
+  Sun,
 } from 'lucide-react';
 import {
   DEFAULT_PRICING_CONFIG,
@@ -32,8 +34,11 @@ interface SettingsViewProps {
   settings: OutreachSettings;
   sheetConfig: SheetConfig;
   geminiStatus: GeminiStatusInfo;
+  theme: 'light' | 'dark';
+  onChangeTheme: (theme: 'light' | 'dark') => void;
   onTestGeminiConnection: (modelOverride?: GeminiModelId) => void | Promise<void>;
   onUpdateSettings: (patch: Partial<OutreachSettings>) => void;
+  onRefreshTemplates?: () => void;
   onUpdateSheetConfig: (patch: Partial<SheetConfig>) => void;
   onSignIn: (loginHint?: string) => void | Promise<void>;
   onSignOut: () => void;
@@ -46,8 +51,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   settings,
   sheetConfig,
   geminiStatus,
+  theme,
+  onChangeTheme,
   onTestGeminiConnection,
   onUpdateSettings,
+  onRefreshTemplates,
   onUpdateSheetConfig,
   onSignIn,
   onSignOut,
@@ -228,6 +236,27 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setTemplatesFeedback('All email templates restored to English defaults.');
   };
 
+  const handleRefreshSavedTemplates = () => {
+    onRefreshTemplates?.();
+    setTemplatesDraft({
+      stage1Subject: settings.stage1Subject ?? DEFAULT_STAGE_TEMPLATES.stage1Subject,
+      stage1Body: settings.stage1Body ?? DEFAULT_STAGE_TEMPLATES.stage1Body,
+      stage2Subject: settings.stage2Subject ?? DEFAULT_STAGE_TEMPLATES.stage2Subject,
+      stage2Body: settings.stage2Body ?? DEFAULT_STAGE_TEMPLATES.stage2Body,
+      stage3Subject: settings.stage3Subject ?? DEFAULT_STAGE_TEMPLATES.stage3Subject,
+      stage3Body: settings.stage3Body ?? DEFAULT_STAGE_TEMPLATES.stage3Body,
+      dealConfirmationSubject:
+        settings.dealConfirmationSubject ?? DEFAULT_STAGE_TEMPLATES.dealConfirmationSubject,
+      dealConfirmationBody:
+        settings.dealConfirmationBody ?? DEFAULT_STAGE_TEMPLATES.dealConfirmationBody,
+      englishSubject: settings.englishSubject ?? DEFAULT_SETTINGS.englishSubject,
+      englishBody: settings.englishBody ?? DEFAULT_SETTINGS.englishBody,
+    });
+    setTemplatesFeedback(
+      'Templates refreshed. All newly generated outreach emails will use the latest saved templates; existing drafts and sent emails remain unchanged.'
+    );
+  };
+
   const previewLowStage1 = calculateStage1Offer('$30', pricingDraft);
   const previewLowStage2 = calculateStage2Offer('$30', pricingDraft);
   const previewHighStage1 = calculateStage1Offer('$100', pricingDraft);
@@ -235,23 +264,65 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   return (
     <div className="space-y-6">
+      {/* Appearance */}
+      <div className="rounded-lg border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900">
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div>
+            <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+              Appearance
+            </h2>
+            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+              Choose between Light and Dark mode for OutreachDesk. Your preference is saved locally on this device.
+            </p>
+          </div>
+          <div className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-1 dark:border-slate-700 dark:bg-slate-800">
+            <button
+              type="button"
+              onClick={() => onChangeTheme('light')}
+              aria-pressed={theme === 'light'}
+              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                theme === 'light'
+                  ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-700 dark:text-slate-100'
+                  : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+              }`}
+            >
+              <Sun className="h-3.5 w-3.5" />
+              Light Mode
+            </button>
+            <button
+              type="button"
+              onClick={() => onChangeTheme('dark')}
+              aria-pressed={theme === 'dark'}
+              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                theme === 'dark'
+                  ? 'bg-blue-700 text-white shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+              }`}
+            >
+              <Moon className="h-3.5 w-3.5" />
+              Dark Mode
+            </button>
+          </div>
+        </div>
+      </div>
+
       {/* Connected Account */}
-      <div className="rounded-lg border border-slate-200 bg-white p-6">
-        <h2 className="text-base font-semibold text-slate-900">
+      <div className="rounded-lg border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900">
+        <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
           Connected Google Account
         </h2>
-        <p className="mt-1 text-xs text-slate-500">
+        <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
           Outreach emails and Google Sheet sync run strictly under your authorized Google Workspace account.
         </p>
 
-        <div className="mt-4 flex flex-wrap items-center justify-between gap-4 border-t border-slate-100 pt-4">
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-4 border-t border-slate-100 pt-4 dark:border-slate-800">
           {connectedEmail ? (
             <>
               <div>
-                <p className="text-sm font-medium text-slate-900">
+                <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
                   {connectedName || 'Connected Account'}
                 </p>
-                <p className="font-mono-tabular text-xs text-slate-600">
+                <p className="font-mono-tabular text-xs text-slate-600 dark:text-slate-400">
                   {connectedEmail}
                 </p>
               </div>
@@ -262,12 +333,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   onChange={(e) => setTargetEmail(e.target.value)}
                   placeholder="Target Gmail (optional, e.g. benjamin.outreach2@gmail.com)"
                   aria-label="Target Google account email"
-                  className="w-64 rounded-md border border-slate-200 px-3 py-1.5 text-xs text-slate-800 placeholder:text-slate-400"
+                  className="w-64 rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-800 placeholder:text-slate-400 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-500"
                 />
                 <button
                   type="button"
                   onClick={() => onSignIn(targetEmail.trim() || undefined)}
-                  className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+                  className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
                 >
                   <RefreshCw className="h-3.5 w-3.5" />
                   {targetEmail.trim() ? 'Connect Target Account' : 'Switch / Refresh Token'}
@@ -275,7 +346,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <button
                   type="button"
                   onClick={onSignOut}
-                  className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 px-3.5 py-2 text-xs font-medium text-rose-700 hover:bg-rose-50 whitespace-nowrap"
+                  className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-rose-700 hover:bg-rose-50 whitespace-nowrap dark:border-slate-700 dark:bg-slate-800 dark:text-rose-400 dark:hover:bg-rose-950/50"
                 >
                   <LogOut className="h-3.5 w-3.5" />
                   Sign Out
@@ -290,7 +361,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 onChange={(e) => setTargetEmail(e.target.value)}
                 placeholder="Target Gmail (optional, e.g. benjamin.outreach2@gmail.com)"
                 aria-label="Target Google account email"
-                className="w-72 rounded-md border border-slate-200 px-3 py-2 text-xs text-slate-800 placeholder:text-slate-400"
+                className="w-72 rounded-md border border-slate-200 bg-white px-3 py-2 text-xs text-slate-800 placeholder:text-slate-400 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:placeholder:text-slate-500"
               />
               <button
                 type="button"
@@ -331,23 +402,23 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           )}
         </div>
 
-        <p className="mt-3 text-[11px] leading-relaxed text-slate-500">
-          Connecting a separate outreach Gmail (such as <span className="font-mono-tabular text-slate-700">benjamin.outreach2@gmail.com</span>)? Enter the address above and allow popups, then check all Gmail and Google Sheets permission boxes. If Google displays <span className="font-medium text-slate-700">Access blocked (403: access_denied)</span>, add that email under <span className="font-medium text-slate-700">Google Cloud Console → OAuth consent screen → Test users</span> for the project owner account.
+        <p className="mt-3 text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
+          Connecting a separate outreach Gmail (such as <span className="font-mono-tabular text-slate-700 dark:text-slate-300">benjamin.outreach2@gmail.com</span>)? Enter the address above and allow popups, then check all Gmail and Google Sheets permission boxes. If Google displays <span className="font-medium text-slate-700 dark:text-slate-300">Access blocked (403: access_denied)</span>, add that email under <span className="font-medium text-slate-700 dark:text-slate-300">Google Cloud Console → OAuth consent screen → Test users</span> for the project owner account.
         </p>
       </div>
 
       {/* Gemini Connection Status */}
-      <div className="rounded-lg border border-slate-200 bg-white p-6">
+      <div className="rounded-lg border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900">
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div>
             <div className="flex items-center gap-2">
-              <Sparkles className="h-4 w-4 text-blue-700" />
-              <h2 className="text-base font-semibold text-slate-900">
+              <Sparkles className="h-4 w-4 text-blue-700 dark:text-blue-400" />
+              <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
                 Gemini Connection Status
               </h2>
             </div>
-            <p className="mt-1 text-xs text-slate-500">
-              Server-side Google Gen AI SDK integration using the runtime <span className="font-mono-tabular font-medium text-slate-700">GEMINI_API_KEY</span> secret (never exposed in frontend code or browser storage).
+            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+              Server-side Google Gen AI SDK integration using the runtime <span className="font-mono-tabular font-medium text-slate-700 dark:text-slate-300">GEMINI_API_KEY</span> secret (never exposed in frontend code or browser storage).
             </p>
           </div>
 
@@ -368,11 +439,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </button>
         </div>
 
-        <div className="mt-4 grid grid-cols-1 gap-4 border-t border-slate-100 pt-4 sm:grid-cols-2">
+        <div className="mt-4 grid grid-cols-1 gap-4 border-t border-slate-100 pt-4 dark:border-slate-800 sm:grid-cols-2">
           <div>
             <label
               htmlFor="gemini-model-select"
-              className="block text-xs font-medium text-slate-700"
+              className="block text-xs font-medium text-slate-700 dark:text-slate-300"
             >
               Selected Gemini Model
             </label>
@@ -384,7 +455,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   geminiModel: e.target.value as GeminiModelId,
                 })
               }
-              className="mt-1 w-full rounded-md border border-slate-200 bg-white px-3 py-1.5 text-sm text-slate-900"
+              className="mt-1 w-full rounded-md border border-slate-200 bg-white px-3 py-1.5 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
             >
               <option value="gemini-4-hydrogen">
                 gemini-4-hydrogen (Default — Search Grounding &amp; Reasoning)
@@ -393,36 +464,36 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 gemini-3.1-flash-lite (Fast, High-Quota)
               </option>
             </select>
-            <p className="mt-1 text-[11px] text-slate-500">
+            <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
               Active model:{' '}
-              <span className="font-mono-tabular font-medium text-slate-800">
+              <span className="font-mono-tabular font-medium text-slate-800 dark:text-slate-200">
                 {geminiStatus.model || activeModel}
               </span>
             </p>
           </div>
 
-          <div className="rounded-md border border-slate-200 bg-slate-50/70 p-3.5">
+          <div className="rounded-md border border-slate-200 bg-slate-50/70 p-3.5 dark:border-slate-700 dark:bg-slate-800/60">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-xs font-medium text-slate-600">
+              <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
                 Live API Status
               </span>
               {geminiStatus.status === 'connected' ? (
-                <span className="inline-flex items-center gap-1 rounded bg-emerald-50 px-2 py-0.5 text-xs font-semibold text-emerald-800">
+                <span className="inline-flex items-center gap-1 rounded bg-emerald-50 px-2 py-0.5 text-xs font-semibold text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300">
                   <CheckCircle2 className="h-3.5 w-3.5" />
                   Connected
                 </span>
               ) : geminiStatus.status === 'testing' ? (
-                <span className="inline-flex items-center gap-1 rounded bg-blue-50 px-2 py-0.5 text-xs font-semibold text-blue-800">
+                <span className="inline-flex items-center gap-1 rounded bg-blue-50 px-2 py-0.5 text-xs font-semibold text-blue-800 dark:bg-blue-950/60 dark:text-blue-300">
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
                   Verifying...
                 </span>
               ) : geminiStatus.status === 'error' ? (
-                <span className="inline-flex items-center gap-1 rounded bg-rose-50 px-2 py-0.5 text-xs font-semibold text-rose-800">
+                <span className="inline-flex items-center gap-1 rounded bg-rose-50 px-2 py-0.5 text-xs font-semibold text-rose-800 dark:bg-rose-950/60 dark:text-rose-300">
                   <AlertCircle className="h-3.5 w-3.5" />
                   Connection Error
                 </span>
               ) : (
-                <span className="inline-flex items-center gap-1 rounded bg-slate-200 px-2 py-0.5 text-xs font-semibold text-slate-700">
+                <span className="inline-flex items-center gap-1 rounded bg-slate-200 px-2 py-0.5 text-xs font-semibold text-slate-700 dark:bg-slate-700 dark:text-slate-200">
                   <ShieldCheck className="h-3.5 w-3.5" />
                   Not Tested
                 </span>
@@ -432,24 +503,24 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <p
               className={`mt-2 text-xs leading-relaxed ${
                 geminiStatus.status === 'error'
-                  ? 'font-medium text-rose-800'
+                  ? 'font-medium text-rose-800 dark:text-rose-300'
                   : geminiStatus.status === 'connected'
-                    ? 'text-emerald-900'
-                    : 'text-slate-600'
+                    ? 'text-emerald-900 dark:text-emerald-300'
+                    : 'text-slate-600 dark:text-slate-400'
               }`}
             >
               {geminiStatus.message}
             </p>
 
             {geminiStatus.checkedAtPKT && (
-              <p className="mt-1.5 font-mono-tabular text-[11px] text-slate-500">
+              <p className="mt-1.5 font-mono-tabular text-[11px] text-slate-500 dark:text-slate-400">
                 Last checked (PKT): {geminiStatus.checkedAtPKT}
                 {geminiStatus.errorCode ? ` · Code: ${geminiStatus.errorCode}` : ''}
               </p>
             )}
 
             {geminiStatus.status === 'error' && (
-              <p className="mt-1.5 text-[11px] text-slate-600">
+              <p className="mt-1.5 text-[11px] text-slate-600 dark:text-slate-400">
                 Update <span className="font-mono-tabular font-medium">GEMINI_API_KEY</span> in Google AI Studio{' '}
                 <span className="font-medium">Settings → Secrets</span>, then click{' '}
                 <span className="font-medium">Test Gemini Connection</span>.
@@ -460,38 +531,38 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       </div>
 
       {/* Daily Limits & Safety */}
-      <div className="rounded-lg border border-slate-200 bg-white p-6">
-        <h2 className="text-base font-semibold text-slate-900">
+      <div className="rounded-lg border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900">
+        <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
           Daily Limits & Safety Controls
         </h2>
         <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
 
           <div>
-            <label className="block text-xs font-medium text-slate-700">
+            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
               Sender Signature Name
             </label>
             <input
               type="text"
               value={settings.senderName}
               onChange={(e) => onUpdateSettings({ senderName: e.target.value })}
-              className="mt-1 w-full rounded-md border border-slate-200 px-3 py-1.5 text-sm"
+              className="mt-1 w-full rounded-md border border-slate-200 bg-white px-3 py-1.5 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
             />
           </div>
 
           <div>
-            <label className="block text-xs font-medium text-slate-700">
+            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
               Agency / Company Name
             </label>
             <input
               type="text"
               value={settings.senderCompany}
               onChange={(e) => onUpdateSettings({ senderCompany: e.target.value })}
-              className="mt-1 w-full rounded-md border border-slate-200 px-3 py-1.5 text-sm"
+              className="mt-1 w-full rounded-md border border-slate-200 bg-white px-3 py-1.5 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
             />
           </div>
 
           <div>
-            <label className="block text-xs font-medium text-slate-700">
+            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
               Daily Research Limit
             </label>
             <input
@@ -502,12 +573,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               onChange={(e) =>
                 onUpdateSettings({ dailyResearchLimit: Number(e.target.value) || 100 })
               }
-              className="mt-1 w-full rounded-md border border-slate-200 px-3 py-1.5 font-mono-tabular text-sm"
+              className="mt-1 w-full rounded-md border border-slate-200 bg-white px-3 py-1.5 font-mono-tabular text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
             />
           </div>
 
           <div>
-            <label className="block text-xs font-medium text-slate-700">
+            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
               Daily Outreach Email Limit
             </label>
             <input
@@ -518,53 +589,76 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               onChange={(e) =>
                 onUpdateSettings({ dailyEmailLimit: Number(e.target.value) || 30 })
               }
-              className="mt-1 w-full rounded-md border border-slate-200 px-3 py-1.5 font-mono-tabular text-sm"
+              className="mt-1 w-full rounded-md border border-slate-200 bg-white px-3 py-1.5 font-mono-tabular text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
             />
           </div>
 
           <div>
-            <label className="block text-xs font-medium text-slate-700">
+            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
               Time Zone (Fixed Agency Standard)
             </label>
             <input
               type="text"
               readOnly
               value="Asia/Karachi (PKT, UTC+05:00)"
-              className="mt-1 w-full rounded-md border border-slate-200 bg-slate-50 px-3 py-1.5 font-mono-tabular text-xs text-slate-700"
+              className="mt-1 w-full rounded-md border border-slate-200 bg-slate-50 px-3 py-1.5 font-mono-tabular text-xs text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
             />
           </div>
 
           <div>
-            <label className="block text-xs font-medium text-slate-700">
-              Random Delay Gap (Minutes)
+            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+              Random Delay Gap Between Approved Emails (Minutes)
             </label>
-            <div className="mt-1 flex items-center gap-2">
-              <input
-                type="number"
-                min={1}
-                max={30}
-                value={settings.minDelayMinutes}
-                onChange={(e) =>
-                  onUpdateSettings({ minDelayMinutes: Number(e.target.value) || 2 })
-                }
-                className="w-20 rounded-md border border-slate-200 px-3 py-1.5 font-mono-tabular text-sm"
-              />
-              <span className="text-xs text-slate-500">to</span>
-              <input
-                type="number"
-                min={1}
-                max={60}
-                value={settings.maxDelayMinutes}
-                onChange={(e) =>
-                  onUpdateSettings({ maxDelayMinutes: Number(e.target.value) || 6 })
-                }
-                className="w-20 rounded-md border border-slate-200 px-3 py-1.5 font-mono-tabular text-sm"
-              />
+            <div className="mt-1 flex flex-wrap items-center gap-2">
+              <div className="flex items-center gap-1.5">
+                <span className="text-[11px] text-slate-500 dark:text-slate-400">Min</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={120}
+                  step={0.5}
+                  aria-label="Minimum random delay in minutes"
+                  value={settings.minDelayMinutes}
+                  onChange={(e) => {
+                    const parsed = Number(e.target.value);
+                    const nextMin = Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
+                    onUpdateSettings({
+                      minDelayMinutes: nextMin,
+                      maxDelayMinutes: Math.max(nextMin, settings.maxDelayMinutes),
+                    });
+                  }}
+                  className="w-20 rounded-md border border-slate-200 bg-white px-2.5 py-1.5 font-mono-tabular text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                />
+              </div>
+              <span className="text-xs text-slate-500 dark:text-slate-400">to</span>
+              <div className="flex items-center gap-1.5">
+                <span className="text-[11px] text-slate-500 dark:text-slate-400">Max</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={180}
+                  step={0.5}
+                  aria-label="Maximum random delay in minutes"
+                  value={settings.maxDelayMinutes}
+                  onChange={(e) => {
+                    const parsed = Number(e.target.value);
+                    const nextMax = Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
+                    onUpdateSettings({
+                      maxDelayMinutes: Math.max(settings.minDelayMinutes, nextMax),
+                    });
+                  }}
+                  className="w-20 rounded-md border border-slate-200 bg-white px-2.5 py-1.5 font-mono-tabular text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                />
+              </div>
+              <span className="text-[11px] text-slate-500 dark:text-slate-400">min</span>
             </div>
+            <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+              Consecutive approved emails wait a random gap within this range before Gmail delivery.
+            </p>
           </div>
 
           <div>
-            <label className="block text-xs font-medium text-slate-700">
+            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
               Bounce Rate Auto-Pause Threshold (%)
             </label>
             <input
@@ -577,24 +671,24 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   bounceRateThresholdPercent: Number(e.target.value) || 5,
                 })
               }
-              className="mt-1 w-full rounded-md border border-slate-200 px-3 py-1.5 font-mono-tabular text-sm"
+              className="mt-1 w-full rounded-md border border-slate-200 bg-white px-3 py-1.5 font-mono-tabular text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
             />
           </div>
 
           <div>
-            <label className="block text-xs font-medium text-slate-700">
+            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
               Gmail Draft Name
             </label>
             <input
               type="text"
               value={settings.gmailDraftName}
               onChange={(e) => onUpdateSettings({ gmailDraftName: e.target.value })}
-              className="mt-1 w-full rounded-md border border-slate-200 px-3 py-1.5 text-sm"
+              className="mt-1 w-full rounded-md border border-slate-200 bg-white px-3 py-1.5 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
             />
           </div>
 
           <div>
-            <label className="block text-xs font-medium text-slate-700">
+            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
               Max Reasonable Rate vs Original Quote (%)
             </label>
             <input
@@ -610,103 +704,67 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   ),
                 })
               }
-              className="mt-1 w-full rounded-md border border-slate-200 px-3 py-1.5 font-mono-tabular text-sm"
+              className="mt-1 w-full rounded-md border border-slate-200 bg-white px-3 py-1.5 font-mono-tabular text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
             />
           </div>
         </div>
 
-        <div className="mt-5 flex flex-wrap gap-6 border-t border-slate-100 pt-4 text-xs text-slate-700">
-          <label className="flex items-center gap-2">
-            <input
-              type="checkbox"
-              checked={settings.respectBusinessHours}
-              onChange={(e) =>
-                onUpdateSettings({ respectBusinessHours: e.target.checked })
-              }
-              className="h-4 w-4 rounded border-slate-300 text-blue-700"
-            />
-            Respect recipient country business hours during paced queue
-          </label>
-          <label className="flex items-center gap-2">
-            <input
-              type="checkbox"
-              checked={settings.requireFollowUpApproval}
-              onChange={(e) =>
-                onUpdateSettings({ requireFollowUpApproval: e.target.checked })
-              }
-              className="h-4 w-4 rounded border-slate-300 text-blue-700"
-            />
-            Require manual approval before sending follow-ups (max 2)
-          </label>
-          <label className="flex items-center gap-2">
-            <input
-              type="checkbox"
-              checked={settings.autoNegotiateStage1}
-              onChange={(e) =>
-                onUpdateSettings({ autoNegotiateStage1: e.target.checked })
-              }
-              className="h-4 w-4 rounded border-slate-300 text-blue-700"
-            />
-            Automatically send Stage 1 negotiation offer ({settings.stage1Percent ?? 20}% of quoted price, min ${settings.stage1MinPrice ?? 10}) on reply sync
-          </label>
-          <label className="flex items-center gap-2">
-            <input
-              type="checkbox"
-              checked={settings.autoNegotiateStage2}
-              onChange={(e) =>
-                onUpdateSettings({ autoNegotiateStage2: e.target.checked })
-              }
-              className="h-4 w-4 rounded border-slate-300 text-blue-700"
-            />
-            Automatically send Stage 2 negotiation offer ({settings.stage2Percent ?? 35}% of original quote, or Stage 1 + ${settings.stage2Increment ?? 5} when below minimum) when Stage 1 is rejected or countered
-          </label>
-          <label className="flex items-center gap-2">
-            <input
-              type="checkbox"
-              checked={settings.autoNegotiateStage3}
-              onChange={(e) =>
-                onUpdateSettings({ autoNegotiateStage3: e.target.checked })
-              }
-              className="h-4 w-4 rounded border-slate-300 text-blue-700"
-            />
-            Automatically request Stage 3 best discounted rate when Stage 2 is rejected or countered
-          </label>
-          <label className="flex items-center gap-2">
-            <input
-              type="checkbox"
-              checked={settings.autoDealConfirmation}
-              onChange={(e) =>
-                onUpdateSettings({ autoDealConfirmation: e.target.checked })
-              }
-              className="h-4 w-4 rounded border-slate-300 text-blue-700"
-            />
-            Automatically send Deal Confirmation reply when publisher accepts Stage 1 or Stage 2 offer
-          </label>
+        <div className="mt-5 flex flex-col gap-3 border-t border-slate-100 pt-4 text-xs text-slate-700 dark:border-slate-800 dark:text-slate-300">
+          <div className="flex flex-wrap gap-6">
+            <label className="flex items-center gap-2">
+              <input
+                type="checkbox"
+                checked={settings.respectBusinessHours}
+                onChange={(e) =>
+                  onUpdateSettings({ respectBusinessHours: e.target.checked })
+                }
+                className="h-4 w-4 rounded border-slate-300 text-blue-700 dark:border-slate-600"
+              />
+              Display recipient country business hours status in Email Outreach
+            </label>
+            <label className="flex items-center gap-2 text-slate-600 dark:text-slate-400">
+              <input
+                type="checkbox"
+                checked
+                readOnly
+                className="h-4 w-4 rounded border-slate-300 text-blue-700 dark:border-slate-600"
+              />
+              Require explicit user approval before any email enters the automatic Gmail sending queue (Always Enabled)
+            </label>
+          </div>
+          <div className="flex items-start gap-2 rounded-md border border-blue-200 bg-blue-50/70 px-3.5 py-2.5 text-xs text-blue-950 dark:border-blue-800/80 dark:bg-blue-950/40 dark:text-blue-200">
+            <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-blue-700 dark:text-blue-400" />
+            <span>
+              <strong>Approval-Triggered Automatic Sending:</strong> Gemini never sends emails on its own. Only drafts where you explicitly click <strong>Approve</strong> are added to the automatic Gmail sending queue, spaced by a random {settings.minDelayMinutes}–{settings.maxDelayMinutes} minute gap between consecutive sends. Failed sends record their error and pause without automatic retries.
+            </span>
+          </div>
           {settings.outreachPaused && (
-            <button
-              type="button"
-              onClick={() =>
-                onUpdateSettings({ outreachPaused: false, pauseReason: '' })
-              }
-              className="rounded bg-emerald-700 px-3 py-1 font-medium text-white hover:bg-emerald-800"
-            >
-              Resume Paused Outreach
-            </button>
+            <div>
+              <button
+                type="button"
+                onClick={() =>
+                  onUpdateSettings({ outreachPaused: false, pauseReason: '' })
+                }
+                className="rounded bg-emerald-700 px-3 py-1 font-medium text-white hover:bg-emerald-800"
+              >
+                Resume Paused Outreach
+              </button>
+            </div>
           )}
         </div>
       </div>
 
       {/* Pricing Configuration */}
-      <div className="rounded-lg border border-slate-200 bg-white p-6">
+      <div className="rounded-lg border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900">
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div>
             <div className="flex items-center gap-2">
-              <DollarSign className="h-4 w-4 text-blue-700" />
-              <h2 className="text-base font-semibold text-slate-900">
+              <DollarSign className="h-4 w-4 text-blue-700 dark:text-blue-400" />
+              <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
                 Pricing Configuration
               </h2>
             </div>
-            <p className="mt-1 text-xs text-slate-500">
+            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
               Configure Stage 1 and Stage 2 negotiation percentages, minimum Stage 1 floor price, and Stage 2 increment. Applied to future manual and automated outreach without changing historical prices.
             </p>
           </div>
@@ -714,7 +772,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <button
               type="button"
               onClick={handleRestorePricingDefaults}
-              className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+              className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
             >
               <RotateCcw className="h-3.5 w-3.5" />
               Restore Defaults
@@ -730,11 +788,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </div>
         </div>
 
-        <div className="mt-4 grid grid-cols-1 gap-4 border-t border-slate-100 pt-4 sm:grid-cols-2 lg:grid-cols-4">
+        <div className="mt-4 grid grid-cols-1 gap-4 border-t border-slate-100 pt-4 dark:border-slate-800 sm:grid-cols-2 lg:grid-cols-4">
           <div>
             <label
               htmlFor="stage1-percent-input"
-              className="block text-xs font-medium text-slate-700"
+              className="block text-xs font-medium text-slate-700 dark:text-slate-300"
             >
               Stage 1 Pricing Percentage (%)
             </label>
@@ -752,14 +810,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   stage1Percent: Number(e.target.value),
                 }));
               }}
-              className="mt-1 w-full rounded-md border border-slate-200 px-3 py-1.5 font-mono-tabular text-sm"
+              className="mt-1 w-full rounded-md border border-slate-200 bg-white px-3 py-1.5 font-mono-tabular text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
             />
           </div>
 
           <div>
             <label
               htmlFor="stage2-percent-input"
-              className="block text-xs font-medium text-slate-700"
+              className="block text-xs font-medium text-slate-700 dark:text-slate-300"
             >
               Stage 2 Pricing Percentage (%)
             </label>
@@ -777,14 +835,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   stage2Percent: Number(e.target.value),
                 }));
               }}
-              className="mt-1 w-full rounded-md border border-slate-200 px-3 py-1.5 font-mono-tabular text-sm"
+              className="mt-1 w-full rounded-md border border-slate-200 bg-white px-3 py-1.5 font-mono-tabular text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
             />
           </div>
 
           <div>
             <label
               htmlFor="stage1-min-price-input"
-              className="block text-xs font-medium text-slate-700"
+              className="block text-xs font-medium text-slate-700 dark:text-slate-300"
             >
               Minimum Stage 1 Price ($)
             </label>
@@ -801,14 +859,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   stage1MinPrice: Number(e.target.value),
                 }));
               }}
-              className="mt-1 w-full rounded-md border border-slate-200 px-3 py-1.5 font-mono-tabular text-sm"
+              className="mt-1 w-full rounded-md border border-slate-200 bg-white px-3 py-1.5 font-mono-tabular text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
             />
           </div>
 
           <div>
             <label
               htmlFor="stage2-increment-input"
-              className="block text-xs font-medium text-slate-700"
+              className="block text-xs font-medium text-slate-700 dark:text-slate-300"
             >
               Stage 2 Increment Below Minimum ($)
             </label>
@@ -825,25 +883,25 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   stage2Increment: Number(e.target.value),
                 }));
               }}
-              className="mt-1 w-full rounded-md border border-slate-200 px-3 py-1.5 font-mono-tabular text-sm"
+              className="mt-1 w-full rounded-md border border-slate-200 bg-white px-3 py-1.5 font-mono-tabular text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
             />
           </div>
         </div>
 
-        <div className="mt-4 grid grid-cols-1 gap-3 rounded-md border border-slate-200 bg-slate-50/70 p-3.5 text-xs text-slate-700 sm:grid-cols-2">
+        <div className="mt-4 grid grid-cols-1 gap-3 rounded-md border border-slate-200 bg-slate-50/70 p-3.5 text-xs text-slate-700 dark:border-slate-700 dark:bg-slate-800/60 dark:text-slate-300 sm:grid-cols-2">
           <div>
-            <p className="font-semibold text-slate-900">
+            <p className="font-semibold text-slate-900 dark:text-slate-100">
               Low Quote Preview ($30 Publisher Quote)
             </p>
             <p className="mt-1">
               Stage 1 ({pricingDraft.stage1Percent}%):{' '}
-              <span className="font-mono-tabular font-semibold text-blue-700">
+              <span className="font-mono-tabular font-semibold text-blue-700 dark:text-blue-400">
                 {previewLowStage1.formattedOffer}
               </span>
               {previewLowStage1.usedMinimumFloor ? ' (minimum floor applied)' : ''}
               {' · '}
               Stage 2:{' '}
-              <span className="font-mono-tabular font-semibold text-slate-900">
+              <span className="font-mono-tabular font-semibold text-slate-900 dark:text-slate-100">
                 {previewLowStage2.formattedOffer}
               </span>
               {previewLowStage2.usedMinimumFloor
@@ -852,17 +910,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </p>
           </div>
           <div>
-            <p className="font-semibold text-slate-900">
+            <p className="font-semibold text-slate-900 dark:text-slate-100">
               Standard Quote Preview ($100 Publisher Quote)
             </p>
             <p className="mt-1">
               Stage 1 ({pricingDraft.stage1Percent}%):{' '}
-              <span className="font-mono-tabular font-semibold text-blue-700">
+              <span className="font-mono-tabular font-semibold text-blue-700 dark:text-blue-400">
                 {previewHighStage1.formattedOffer}
               </span>
               {' · '}
               Stage 2 ({pricingDraft.stage2Percent}%):{' '}
-              <span className="font-mono-tabular font-semibold text-slate-900">
+              <span className="font-mono-tabular font-semibold text-slate-900 dark:text-slate-100">
                 {previewHighStage2.formattedOffer}
               </span>
             </p>
@@ -870,7 +928,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </div>
 
         {pricingFeedback && (
-          <p className="mt-3 flex items-center gap-1.5 text-xs font-medium text-emerald-700">
+          <p className="mt-3 flex items-center gap-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-400">
             <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
             {pricingFeedback}
           </p>
@@ -878,24 +936,32 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       </div>
 
       {/* Email Templates */}
-      <div className="rounded-lg border border-slate-200 bg-white p-6">
+      <div className="rounded-lg border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900">
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div>
             <div className="flex items-center gap-2">
-              <FileText className="h-4 w-4 text-blue-700" />
-              <h2 className="text-base font-semibold text-slate-900">
+              <FileText className="h-4 w-4 text-blue-700 dark:text-blue-400" />
+              <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
                 Email Templates (English)
               </h2>
             </div>
-            <p className="mt-1 text-xs text-slate-500">
+            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
               Edit and save templates for each outreach stage. Changes apply only to future outgoing emails and never send emails automatically.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
+              onClick={handleRefreshSavedTemplates}
+              className="inline-flex items-center gap-1.5 rounded-md border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-medium text-blue-800 hover:bg-blue-100 whitespace-nowrap dark:border-blue-800/80 dark:bg-blue-950/60 dark:text-blue-300 dark:hover:bg-blue-950"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              Refresh Templates
+            </button>
+            <button
+              type="button"
               onClick={handleRestoreAllTemplates}
-              className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+              className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
             >
               <RotateCcw className="h-3.5 w-3.5" />
               Restore All Defaults
@@ -911,36 +977,36 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </div>
         </div>
 
-        <p className="mt-3 rounded-md border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] text-slate-600">
+        <p className="mt-3 rounded-md border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] text-slate-600 dark:border-slate-700 dark:bg-slate-800/60 dark:text-slate-400">
           Supported placeholders:{' '}
-          <span className="font-mono-tabular text-slate-800">
+          <span className="font-mono-tabular text-slate-800 dark:text-slate-200">
             {'{{greetingName}}'}, {'{{websiteName}}'}, {'{{domain}}'}, {'{{offerPrice}}'}, {'{{dealPrice}}'}, {'{{quotedPrice}}'}, {'{{senderName}}'}, {'{{senderEmail}}'}
           </span>
         </p>
 
         {templatesFeedback && (
-          <p className="mt-3 flex items-center gap-1.5 text-xs font-medium text-emerald-700">
+          <p className="mt-3 flex items-center gap-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-400">
             <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
             {templatesFeedback}
           </p>
         )}
 
-        <div className="mt-4 space-y-5 border-t border-slate-100 pt-4">
+        <div className="mt-4 space-y-5 border-t border-slate-100 pt-4 dark:border-slate-800">
           {/* 1. Stage 1 Email Template */}
-          <div className="rounded-md border border-slate-200 p-4">
+          <div className="rounded-md border border-slate-200 p-4 dark:border-slate-800">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <h3 className="text-xs font-semibold text-slate-900">
+                <h3 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
                   1. Stage 1 Email Template
                 </h3>
-                <p className="text-[11px] text-slate-500">
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
                   Uses {'{{offerPrice}}'} (Stage 1 calculated offer) and {'{{senderName}}'}.
                 </p>
               </div>
               <button
                 type="button"
                 onClick={() => handleRestoreSingleTemplate('stage1')}
-                className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
+                className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
               >
                 <RotateCcw className="h-3 w-3" />
                 Restore Default
@@ -948,7 +1014,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </div>
             <div className="mt-3 space-y-2.5">
               <div>
-                <label className="block text-[11px] font-medium text-slate-700">
+                <label className="block text-[11px] font-medium text-slate-700 dark:text-slate-300">
                   Subject (Fallback when thread subject is unavailable)
                 </label>
                 <input
@@ -961,11 +1027,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       stage1Subject: e.target.value,
                     }));
                   }}
-                  className="mt-1 w-full rounded-md border border-slate-200 px-3 py-1.5 text-xs"
+                  className="mt-1 w-full rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                 />
               </div>
               <div>
-                <label className="block text-[11px] font-medium text-slate-700">
+                <label className="block text-[11px] font-medium text-slate-700 dark:text-slate-300">
                   Body
                 </label>
                 <textarea
@@ -978,27 +1044,27 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       stage1Body: e.target.value,
                     }));
                   }}
-                  className="mt-1 w-full rounded-md border border-slate-200 p-2.5 font-sans text-xs leading-relaxed"
+                  className="mt-1 w-full rounded-md border border-slate-200 bg-white p-2.5 font-sans text-xs leading-relaxed text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                 />
               </div>
             </div>
           </div>
 
           {/* 2. Stage 2 Email Template */}
-          <div className="rounded-md border border-slate-200 p-4">
+          <div className="rounded-md border border-slate-200 p-4 dark:border-slate-800">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <h3 className="text-xs font-semibold text-slate-900">
+                <h3 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
                   2. Stage 2 Email Template
                 </h3>
-                <p className="text-[11px] text-slate-500">
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
                   Uses {'{{offerPrice}}'} (Stage 2 calculated offer) and {'{{senderName}}'}.
                 </p>
               </div>
               <button
                 type="button"
                 onClick={() => handleRestoreSingleTemplate('stage2')}
-                className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
+                className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
               >
                 <RotateCcw className="h-3 w-3" />
                 Restore Default
@@ -1006,7 +1072,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </div>
             <div className="mt-3 space-y-2.5">
               <div>
-                <label className="block text-[11px] font-medium text-slate-700">
+                <label className="block text-[11px] font-medium text-slate-700 dark:text-slate-300">
                   Subject (Fallback when thread subject is unavailable)
                 </label>
                 <input
@@ -1019,11 +1085,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       stage2Subject: e.target.value,
                     }));
                   }}
-                  className="mt-1 w-full rounded-md border border-slate-200 px-3 py-1.5 text-xs"
+                  className="mt-1 w-full rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                 />
               </div>
               <div>
-                <label className="block text-[11px] font-medium text-slate-700">
+                <label className="block text-[11px] font-medium text-slate-700 dark:text-slate-300">
                   Body
                 </label>
                 <textarea
@@ -1036,27 +1102,27 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       stage2Body: e.target.value,
                     }));
                   }}
-                  className="mt-1 w-full rounded-md border border-slate-200 p-2.5 font-sans text-xs leading-relaxed"
+                  className="mt-1 w-full rounded-md border border-slate-200 bg-white p-2.5 font-sans text-xs leading-relaxed text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                 />
               </div>
             </div>
           </div>
 
           {/* 3. Stage 3 Email Template */}
-          <div className="rounded-md border border-slate-200 p-4">
+          <div className="rounded-md border border-slate-200 p-4 dark:border-slate-800">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <h3 className="text-xs font-semibold text-slate-900">
+                <h3 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
                   3. Stage 3 Email Template
                 </h3>
-                <p className="text-[11px] text-slate-500">
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
                   Requests the publisher&apos;s best discounted rate using {'{{senderName}}'}.
                 </p>
               </div>
               <button
                 type="button"
                 onClick={() => handleRestoreSingleTemplate('stage3')}
-                className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
+                className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
               >
                 <RotateCcw className="h-3 w-3" />
                 Restore Default
@@ -1064,7 +1130,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </div>
             <div className="mt-3 space-y-2.5">
               <div>
-                <label className="block text-[11px] font-medium text-slate-700">
+                <label className="block text-[11px] font-medium text-slate-700 dark:text-slate-300">
                   Subject (Fallback when thread subject is unavailable)
                 </label>
                 <input
@@ -1077,11 +1143,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       stage3Subject: e.target.value,
                     }));
                   }}
-                  className="mt-1 w-full rounded-md border border-slate-200 px-3 py-1.5 text-xs"
+                  className="mt-1 w-full rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                 />
               </div>
               <div>
-                <label className="block text-[11px] font-medium text-slate-700">
+                <label className="block text-[11px] font-medium text-slate-700 dark:text-slate-300">
                   Body
                 </label>
                 <textarea
@@ -1094,27 +1160,27 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       stage3Body: e.target.value,
                     }));
                   }}
-                  className="mt-1 w-full rounded-md border border-slate-200 p-2.5 font-sans text-xs leading-relaxed"
+                  className="mt-1 w-full rounded-md border border-slate-200 bg-white p-2.5 font-sans text-xs leading-relaxed text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                 />
               </div>
             </div>
           </div>
 
           {/* 4. Confirmation Message Template */}
-          <div className="rounded-md border border-slate-200 p-4">
+          <div className="rounded-md border border-slate-200 p-4 dark:border-slate-800">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <h3 className="text-xs font-semibold text-slate-900">
+                <h3 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
                   4. Confirmation Message Template
                 </h3>
-                <p className="text-[11px] text-slate-500">
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
                   Uses {'{{dealPrice}}'}, {'{{domain}}'}, {'{{websiteName}}'}, and {'{{senderName}}'}.
                 </p>
               </div>
               <button
                 type="button"
                 onClick={() => handleRestoreSingleTemplate('confirmation')}
-                className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
+                className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
               >
                 <RotateCcw className="h-3 w-3" />
                 Restore Default
@@ -1122,7 +1188,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </div>
             <div className="mt-3 space-y-2.5">
               <div>
-                <label className="block text-[11px] font-medium text-slate-700">
+                <label className="block text-[11px] font-medium text-slate-700 dark:text-slate-300">
                   Subject (Fallback when thread subject is unavailable)
                 </label>
                 <input
@@ -1135,11 +1201,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       dealConfirmationSubject: e.target.value,
                     }));
                   }}
-                  className="mt-1 w-full rounded-md border border-slate-200 px-3 py-1.5 text-xs"
+                  className="mt-1 w-full rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                 />
               </div>
               <div>
-                <label className="block text-[11px] font-medium text-slate-700">
+                <label className="block text-[11px] font-medium text-slate-700 dark:text-slate-300">
                   Body
                 </label>
                 <textarea
@@ -1152,27 +1218,27 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       dealConfirmationBody: e.target.value,
                     }));
                   }}
-                  className="mt-1 w-full rounded-md border border-slate-200 p-2.5 font-sans text-xs leading-relaxed"
+                  className="mt-1 w-full rounded-md border border-slate-200 bg-white p-2.5 font-sans text-xs leading-relaxed text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                 />
               </div>
             </div>
           </div>
 
           {/* 5. Initial Outreach Email Template */}
-          <div className="rounded-md border border-slate-200 p-4">
+          <div className="rounded-md border border-slate-200 p-4 dark:border-slate-800">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <h3 className="text-xs font-semibold text-slate-900">
+                <h3 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
                   5. Initial Outreach Email Template (English)
                 </h3>
-                <p className="text-[11px] text-slate-500">
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
                   Uses {'{{greetingName}}'} (Website Name or generic fallback), {'{{domain}}'}, {'{{category}}'}, {'{{senderName}}'}, and {'{{senderEmail}}'}.
                 </p>
               </div>
               <button
                 type="button"
                 onClick={() => handleRestoreSingleTemplate('initial')}
-                className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
+                className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
               >
                 <RotateCcw className="h-3 w-3" />
                 Restore Default
@@ -1180,7 +1246,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </div>
             <div className="mt-3 space-y-2.5">
               <div>
-                <label className="block text-[11px] font-medium text-slate-700">
+                <label className="block text-[11px] font-medium text-slate-700 dark:text-slate-300">
                   Subject
                 </label>
                 <input
@@ -1193,11 +1259,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       englishSubject: e.target.value,
                     }));
                   }}
-                  className="mt-1 w-full rounded-md border border-slate-200 px-3 py-1.5 text-xs"
+                  className="mt-1 w-full rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                 />
               </div>
               <div>
-                <label className="block text-[11px] font-medium text-slate-700">
+                <label className="block text-[11px] font-medium text-slate-700 dark:text-slate-300">
                   Body
                 </label>
                 <textarea
@@ -1210,7 +1276,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       englishBody: e.target.value,
                     }));
                   }}
-                  className="mt-1 w-full rounded-md border border-slate-200 p-2.5 font-sans text-xs leading-relaxed"
+                  className="mt-1 w-full rounded-md border border-slate-200 bg-white p-2.5 font-sans text-xs leading-relaxed text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                 />
               </div>
             </div>
@@ -1230,20 +1296,39 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       </div>
 
       {/* Google Sheet Tabs Configuration */}
-      <div className="rounded-lg border border-slate-200 bg-white p-6">
+      <div className="rounded-lg border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900">
         <div className="flex items-center justify-between">
           <div>
-            <h2 className="text-base font-semibold text-slate-900">
+            <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
               Google Sheet Source of Truth
             </h2>
-            <p className="mt-0.5 text-xs text-slate-500">
-              Configure tab names inside spreadsheet {sheetConfig.spreadsheetId || '(none connected)'}.
+            <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+              Maintains <span className="font-medium text-slate-700 dark:text-slate-300">Outreach Master</span> and <span className="font-medium text-slate-700 dark:text-slate-300">Final Results</span> inside spreadsheet {sheetConfig.spreadsheetId || '(none connected)'}.
             </p>
+            {sheetConfig.spreadsheetId && (
+              <p
+                className={`mt-1 text-xs font-medium ${
+                  sheetConfig.lastSyncStatus === 'error'
+                    ? 'text-rose-700 dark:text-rose-400'
+                    : sheetConfig.lastSyncStatus === 'syncing'
+                      ? 'text-blue-700 dark:text-blue-400'
+                      : 'text-emerald-700 dark:text-emerald-400'
+                }`}
+              >
+                {sheetConfig.lastSyncStatus === 'error'
+                  ? `Sync Error: ${sheetConfig.lastSyncError || 'Failed to sync'}`
+                  : sheetConfig.lastSyncStatus === 'syncing'
+                    ? 'Synchronizing...'
+                    : sheetConfig.lastSyncedPKT
+                      ? `Last Synced: ${sheetConfig.lastSyncedPKT}`
+                      : 'Connected'}
+              </p>
+            )}
           </div>
           <button
             type="button"
             onClick={onOpenImport}
-            className="rounded-md border border-slate-200 px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+            className="rounded-md border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
           >
             Change / Connect Sheet
           </button>
@@ -1251,7 +1336,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
         <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-5">
           <div>
-            <label className="block text-xs font-medium text-slate-700">
+            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
               Working Master Tab
             </label>
             <input
@@ -1260,11 +1345,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               onChange={(e) =>
                 onUpdateSheetConfig({ workingTabName: e.target.value })
               }
-              className="mt-1 w-full rounded-md border border-slate-200 px-3 py-1.5 text-sm"
+              className="mt-1 w-full rounded-md border border-slate-200 bg-white px-3 py-1.5 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
             />
           </div>
           <div>
-            <label className="block text-xs font-medium text-slate-700">
+            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
               Original Data Tab (Protected)
             </label>
             <input
@@ -1273,11 +1358,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               onChange={(e) =>
                 onUpdateSheetConfig({ originalDataTabName: e.target.value })
               }
-              className="mt-1 w-full rounded-md border border-slate-200 px-3 py-1.5 text-sm"
+              className="mt-1 w-full rounded-md border border-slate-200 bg-white px-3 py-1.5 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
             />
           </div>
           <div>
-            <label className="block text-xs font-medium text-slate-700">
+            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
               Final Results Tab (Preserved)
             </label>
             <input
@@ -1286,11 +1371,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               onChange={(e) =>
                 onUpdateSheetConfig({ finalResultsTabName: e.target.value })
               }
-              className="mt-1 w-full rounded-md border border-slate-200 px-3 py-1.5 text-sm"
+              className="mt-1 w-full rounded-md border border-slate-200 bg-white px-3 py-1.5 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
             />
           </div>
           <div>
-            <label className="block text-xs font-medium text-slate-700">
+            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
               Final Report Tab
             </label>
             <input
@@ -1299,11 +1384,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               onChange={(e) =>
                 onUpdateSheetConfig({ finalReportTabName: e.target.value })
               }
-              className="mt-1 w-full rounded-md border border-slate-200 px-3 py-1.5 text-sm"
+              className="mt-1 w-full rounded-md border border-slate-200 bg-white px-3 py-1.5 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
             />
           </div>
           <div>
-            <label className="block text-xs font-medium text-slate-700">
+            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
               Activity Log Tab
             </label>
             <input
@@ -1312,15 +1397,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               onChange={(e) =>
                 onUpdateSheetConfig({ activityLogTabName: e.target.value })
               }
-              className="mt-1 w-full rounded-md border border-slate-200 px-3 py-1.5 text-sm"
+              className="mt-1 w-full rounded-md border border-slate-200 bg-white px-3 py-1.5 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
             />
           </div>
         </div>
       </div>
 
       {/* Compliance & Daily Workflow Reference */}
-      <div className="rounded-lg border border-slate-200 bg-white p-6 text-xs leading-relaxed text-slate-600">
-        <h3 className="text-sm font-semibold text-slate-900">
+      <div className="rounded-lg border border-slate-200 bg-white p-6 text-xs leading-relaxed text-slate-600 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400">
+        <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
           Daily Workflow & Compliance Notes (GDPR / LSSI-CE)
         </h3>
         <ul className="mt-2 list-disc space-y-1 pl-5">
@@ -1331,7 +1416,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             Research only records publicly visible editorial/advertising contacts and confirmed legal-notice countries; unconfirmed fields remain Unknown or Not Found.
           </li>
           <li>
-            See <span className="font-mono-tabular font-medium text-slate-800">SETUP_GUIDE.md</span> and <span className="font-mono-tabular font-medium text-slate-800">README.md</span> in the project root for full Google Workspace credential and daily capacity instructions.
+            See <span className="font-mono-tabular font-medium text-slate-800 dark:text-slate-200">SETUP_GUIDE.md</span> and <span className="font-mono-tabular font-medium text-slate-800 dark:text-slate-200">README.md</span> in the project root for full Google Workspace credential and daily capacity instructions.
           </li>
         </ul>
       </div>
