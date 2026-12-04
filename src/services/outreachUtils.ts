@@ -18,15 +18,50 @@ import {
   parseCategories,
 } from '../shared/researchCategories.ts';
 import { normalizeCountryName } from '../shared/countryUtils.ts';
+import {
+  buildDealConfirmationEmail,
+  buildStage1NegotiationEmail,
+  buildStage2NegotiationEmail,
+  buildStage3NegotiationEmail,
+  calculateStage1Offer,
+  calculateStage2Offer,
+  DEFAULT_PRICING_CONFIG,
+  DEFAULT_STAGE_TEMPLATES,
+  formatThreadReplySubject,
+  parseNegotiationAmount,
+  resolveWebsiteGreetingName,
+} from '../shared/negotiationUtils.ts';
+import { extractEmailAddress } from './gmailService.ts';
 import type {
   ActivityLogEntry,
   EmailHistoryEntry,
   EmailHistoryStageLabel,
   FinalReportData,
+  GmailReplyItem,
   OriginalDataRow,
+  OutreachDraft,
   OutreachSettings,
   WebsiteRow,
 } from '../shared/types.ts';
+
+export const DEFAULT_INITIAL_TEMPLATE = {
+  englishSubject: 'Guest Post Inquiry — {{domain}}',
+  englishBody: `Hi {{greetingName}},
+
+I’m interested in publishing guest posts on your website and establishing a long-term working relationship.
+
+Could you please share your current publishing rates and guest post guidelines? My key requirements are:
+
+1. Do-follow backlinks
+2. Google-indexed content
+3. Articles remain published for at least one year
+4. Payment via PayPal or Payoneer
+
+I look forward to hearing from you and exploring potential collaboration opportunities.
+
+Best regards,
+{{senderName}}`,
+} as const;
 
 export const DEFAULT_SETTINGS: OutreachSettings = {
   senderName: 'Benjamin Walker',
@@ -43,46 +78,19 @@ export const DEFAULT_SETTINGS: OutreachSettings = {
   autoNegotiateStage3: true,
   autoDealConfirmation: true,
   maxNegotiationBudgetPercent: 60,
+  stage1Percent: DEFAULT_PRICING_CONFIG.stage1Percent,
+  stage2Percent: DEFAULT_PRICING_CONFIG.stage2Percent,
+  stage1MinPrice: DEFAULT_PRICING_CONFIG.stage1MinPrice,
+  stage2Increment: DEFAULT_PRICING_CONFIG.stage2Increment,
   bounceRateThresholdPercent: 5,
   outreachPaused: false,
   pauseReason: '',
   respectBusinessHours: true,
   gmailDraftName: 'Guest Post Collaboration Opportunity',
-  englishSubject: 'Guest Post Inquiry — {{domain}}',
-  englishBody: `Hi {{domain}},
-
-I’m interested in publishing guest posts on your website and establishing a long-term working relationship.
-
-Could you please share your current publishing rates and guest post guidelines? My key requirements are:
-
-1. Do-follow backlinks
-2. Google-indexed content
-3. Articles remain published for at least one year
-4. Payment via PayPal or Payoneer
-
-I look forward to hearing from you and exploring potential collaboration opportunities.
-
-Best regards,
-{{senderName}}`,
-  spanishSubject: 'Propuesta de colaboración — Artículo invitado en {{domain}}',
-  spanishBody: `Hola, equipo editorial de {{domain}}:
-
-Espero que se encuentren muy bien. Me llamo {{senderName}} y gestiono colaboraciones editoriales para clientes del sector {{category}}.
-
-Nos gustaría consultar sus tarifas y requisitos editoriales para publicar un artículo invitado o contenido patrocinado en {{domain}}.
-
-Nuestras condiciones habituales de publicación son:
-- Enlaces do-follow integrados de forma natural en el contenido
-- Artículo indexado en Google
-- Permanencia mínima de la publicación de al menos 12 meses
-- Pago rápido mediante PayPal o Payoneer
-
-Muchas gracias por su atención. Quedo atento a su respuesta.
-
-Un cordial saludo,
-{{senderName}}
-{{senderCompany}} | {{senderEmail}}
-De conformidad con la normativa aplicable sobre comunicaciones comerciales B2B, si no desea recibir futuras propuestas, responda con "Baja" y retiraremos {{domain}} de inmediato.`,
+  englishSubject: DEFAULT_INITIAL_TEMPLATE.englishSubject,
+  englishBody: DEFAULT_INITIAL_TEMPLATE.englishBody,
+  ...DEFAULT_STAGE_TEMPLATES,
+  geminiModel: 'gemini-4-hydrogen',
 };
 
 export function personalizeTemplate(
@@ -94,7 +102,13 @@ export function personalizeTemplate(
   const primaryCat = getPrimaryCategory(site);
   const cleanCategory =
     primaryCat && primaryCat !== 'Unknown' ? primaryCat : 'editorial';
+  const greetingName = resolveWebsiteGreetingName(site.siteName, site.domainName);
+  const displaySiteName =
+    greetingName !== 'there' ? greetingName : site.domainName;
   return template
+    .replace(/\{\{greetingName\}\}/gi, greetingName)
+    .replace(/\{\{websiteName\}\}/gi, displaySiteName)
+    .replace(/\{\{siteName\}\}/gi, displaySiteName)
     .replace(/\{\{domain\}\}/gi, site.domainName)
     .replace(/\[Domain Name\]/gi, site.domainName)
     .replace(/\[domain\]/gi, site.domainName)
@@ -119,6 +133,12 @@ export function computeDealStatus(site: WebsiteRow): string {
   if (stage === 'Manual Review Required') {
     return 'Manual Review Required';
   }
+  if (stage === 'Deal Confirmation Queued') {
+    return 'Deal Confirmation Queued';
+  }
+  if (stage === 'Accepted') {
+    return 'Accepted — Ready for Deal Confirmation';
+  }
   if (stage === 'Counteroffer Received' || stage === 'Awaiting Final Approval') {
     return stage === 'Awaiting Final Approval'
       ? 'Deal Confirmed (Pending Confirmation Email)'
@@ -131,16 +151,13 @@ export function computeDealStatus(site: WebsiteRow): string {
     return 'Stage 3 Sent';
   }
   if (
-    stage === 'Stage 2 — Offer Sent (35%)' ||
-    stage === 'Stage 2 — Second Offer Sent (35%)' ||
+    stage.startsWith('Stage 2') ||
     stage === 'Stage 2 Sent'
   ) {
     return 'Stage 2 Sent';
   }
   if (
-    stage === 'Stage 1 — Offer Sent (20%)' ||
-    stage === 'Stage 1 — Offer Sent' ||
-    stage === 'Stage 1 — Initial Offer Sent (20%)' ||
+    stage.startsWith('Stage 1') ||
     stage === 'Stage 1 Sent'
   ) {
     return 'Stage 1 Sent';
@@ -158,25 +175,60 @@ export function computeDealStatus(site: WebsiteRow): string {
   return site.dealStatus || 'Not Started';
 }
 
+export function extractTemplateSignatureSnippet(templateBody?: string): string {
+  if (!templateBody) return '';
+  const stripped = templateBody
+    .replace(/\{\{[^}]+\}\}/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const sentences = stripped
+    .split(/(?<=[.!?])\s+|\n+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 22 && !/^(hi|hello|best regards|thank you)/i.test(s));
+  return (sentences[0] || '').toLowerCase();
+}
+
 export function detectStageLabelFromEmail(
   direction: 'Outgoing' | 'Incoming',
   body: string,
-  subject: string
+  subject: string,
+  settings?: Partial<OutreachSettings>
 ): EmailHistoryStageLabel {
   if (direction === 'Incoming') return 'Publisher Reply';
-  const lowerBody = (body || '').toLowerCase();
+  const normBody = (body || '').replace(/\s+/g, ' ').trim().toLowerCase();
   const lowerSubj = (subject || '').toLowerCase();
-  if (lowerBody.includes('we agree to the rate of')) return 'Deal Confirmation';
-  if (lowerBody.includes('best discounted rate for long-term cooperation')) {
+
+  const customDealSnippet = extractTemplateSignatureSnippet(settings?.dealConfirmationBody);
+  const customS3Snippet = extractTemplateSignatureSnippet(settings?.stage3Body);
+  const customS2Snippet = extractTemplateSignatureSnippet(settings?.stage2Body);
+  const customS1Snippet = extractTemplateSignatureSnippet(settings?.stage1Body);
+
+  if (
+    normBody.includes('we agree to the rate of') ||
+    lowerSubj.includes('deal confirmation') ||
+    (customDealSnippet && normBody.includes(customDealSnippet))
+  ) {
+    return 'Deal Confirmation';
+  }
+  if (
+    normBody.includes('best discounted rate for long-term cooperation') ||
+    (customS3Snippet && normBody.includes(customS3Snippet))
+  ) {
     return 'Stage 3 (Best Rate)';
   }
-  if (lowerBody.includes('per post and look forward to building a lasting collaboration')) {
+  if (
+    normBody.includes('per post and look forward to building a lasting collaboration') ||
+    (customS2Snippet && normBody.includes(customS2Snippet))
+  ) {
     return 'Stage 2 (35%)';
   }
-  if (lowerBody.includes('would you be willing to offer this placement for')) {
+  if (
+    normBody.includes('would you be willing to offer this placement for') ||
+    (customS1Snippet && normBody.includes(customS1Snippet))
+  ) {
     return 'Stage 1 (20%)';
   }
-  if (lowerSubj.startsWith('re:') && lowerBody.includes('follow up')) {
+  if (lowerSubj.startsWith('re:') && normBody.includes('follow up')) {
     return 'Follow-Up #1';
   }
   return 'Initial Contact';
@@ -219,23 +271,323 @@ export function buildFollowUpDraftText(
   settings: OutreachSettings,
   senderEmail: string
 ): { subject: string; body: string } {
-  const isSpanish = site.language === 'es';
-  if (isSpanish) {
-    return {
-      subject: `Re: Propuesta de colaboración — Artículo invitado en ${site.domainName}`,
-      body:
-        followUpNumber === 1
-          ? `Hola de nuevo, equipo de ${site.domainName}:\n\nLes escribo brevemente para dar seguimiento a mi correo anterior sobre la publicación de un artículo patrocinado o invitado en ${site.domainName}.\n\n¿Podrían confirmarnos sus tarifas y condiciones (enlace do-follow, indexación en Google, mínimo 12 meses online, pago por PayPal o Payoneer)?\n\nGracias de antemano.\n\nUn saludo,\n${settings.senderName}\n${senderEmail}\nResponda "Baja" para no recibir más mensajes.`
-          : `Hola, equipo de ${site.domainName}:\n\nÚltimo recordatorio cordial por si nuestro correo sobre una colaboración editorial en ${site.domainName} quedó traspapelado.\n\nSi aceptan artículos invitados o patrocinados, estaremos encantados de revisar sus tarifas.\n\nSaludos cordiales,\n${settings.senderName}\n${senderEmail}\nResponda "Baja" para cancelar futuros avisos.`,
-    };
-  }
-
+  const greetingName = resolveWebsiteGreetingName(site.siteName, site.domainName);
   return {
     subject: `Re: Guest Post Collaboration Opportunity — ${site.domainName}`,
     body:
       followUpNumber === 1
-        ? `Hello ${site.domainName} Team,\n\nI wanted to follow up briefly on my earlier message regarding a guest post or sponsored article collaboration on ${site.domainName}.\n\nCould you let me know your rates and guidelines (do-follow link, Google-indexed, minimum 12 months live, PayPal or Payoneer)?\n\nThank you,\n${settings.senderName}\n${senderEmail}\nReply "Opt out" if you prefer not to receive future emails.`
-        : `Hello ${site.domainName} Team,\n\nJust a final quick follow-up in case my previous inquiry about contributing a guest post on ${site.domainName} was missed.\n\nIf you are open to sponsored collaborations, please share your rates whenever convenient.\n\nBest regards,\n${settings.senderName}\n${senderEmail}\nReply "Opt out" if you prefer not to receive future emails.`,
+        ? `Hi ${greetingName},\n\nI wanted to follow up briefly on my earlier message regarding a guest post or sponsored article collaboration on ${site.domainName}.\n\nCould you let me know your rates and guidelines (do-follow link, Google-indexed, minimum 12 months live, PayPal or Payoneer)?\n\nThank you,\n${settings.senderName}\n${senderEmail}\nReply "Opt out" if you prefer not to receive future emails.`
+        : `Hi ${greetingName},\n\nJust a final quick follow-up in case my previous inquiry about contributing a guest post on ${site.domainName} was missed.\n\nIf you are open to sponsored collaborations, please share your rates whenever convenient.\n\nBest regards,\n${settings.senderName}\n${senderEmail}\nReply "Opt out" if you prefer not to receive future emails.`,
+  };
+}
+
+export function buildInterestedReplyDraftText(
+  site: WebsiteRow | undefined,
+  reply: GmailReplyItem,
+  settings: OutreachSettings
+): { subject: string; body: string } {
+  const domain = site?.domainName || reply.domainName;
+  const greetingName = resolveWebsiteGreetingName(site?.siteName, domain);
+  const senderName = (settings.senderName || 'Benjamin Walker').trim() || 'Benjamin Walker';
+  const subject = formatThreadReplySubject(
+    reply.translatedSubjectEn || reply.subject || site?.originalEmailSubject,
+    `Re: Guest Post Collaboration — ${domain}`
+  );
+  return {
+    subject,
+    body: `Hi ${greetingName},\n\nThank you for getting back to us regarding a collaboration on ${domain}.\n\nCould you please share your best publishing rate and editorial requirements (do-follow backlink, Google-indexed, minimum 12 months live, PayPal or Payoneer payment)?\n\nLooking forward to your reply.\n\nBest regards,\n${senderName}`,
+  };
+}
+
+export function buildSuggestedInboxReplyDraft(
+  reply: GmailReplyItem,
+  site: WebsiteRow | undefined,
+  settings: OutreachSettings,
+  senderEmail: string
+): OutreachDraft | null {
+  if (
+    site?.optedOut ||
+    reply.classification === 'Declined' ||
+    reply.classification === 'Bounced'
+  ) {
+    return null;
+  }
+
+  const stage = site?.negotiationStage || 'None';
+  if (
+    stage === 'Deal Confirmed' ||
+    stage === 'Spreadsheet Archived' ||
+    stage === 'Negotiation Rejected' ||
+    stage === 'Finalized'
+  ) {
+    return null;
+  }
+
+  const replyToEmail =
+    extractEmailAddress(reply.fromEmail) ||
+    extractEmailAddress(site?.contactEmail || '') ||
+    site?.contactEmail ||
+    '';
+  if (!replyToEmail) return null;
+
+  const domainName = site?.domainName || reply.domainName;
+  const threadId =
+    reply.threadId || site?.replyThreadId || site?.gmailThreadId || undefined;
+  const baseSubjectSource =
+    reply.translatedSubjectEn || reply.subject || site?.originalEmailSubject;
+  const nowPKT = formatPKTDateTime(new Date());
+
+  // 1. Deal Confirmation when publisher accepted Stage 1 / Stage 2 or has an agreed/counteroffer price ready
+  const dealCandidatePrice = (
+    site?.finalPrice ||
+    site?.negotiationStage3Rate ||
+    site?.publisherCounteroffer ||
+    (site?.negotiationOutcome === 'Accepted'
+      ? site?.negotiationStage2Offer || site?.negotiationOffer || ''
+      : '')
+  ).trim();
+  const isReadyForDealConfirm =
+    Boolean(dealCandidatePrice) &&
+    parseNegotiationAmount(dealCandidatePrice) !== null &&
+    (stage === 'Awaiting Final Approval' ||
+      stage === 'Accepted' ||
+      stage === 'Deal Confirmation Queued' ||
+      site?.negotiationOutcome === 'Accepted' ||
+      (Boolean(site?.negotiationStage3SentAtPKT) &&
+        (stage === 'Counteroffer Received' || stage === 'Manual Review Required')));
+
+  if (isReadyForDealConfirm) {
+    const email = buildDealConfirmationEmail(
+      dealCandidatePrice,
+      domainName,
+      settings.senderName,
+      baseSubjectSource,
+      {
+        templateSubject: settings.dealConfirmationSubject,
+        templateBody: settings.dealConfirmationBody,
+        domainName,
+        siteName: site?.siteName,
+        quotedPrice: site?.quotedPrice,
+        stage1Offer: site?.negotiationOffer,
+        stage2Offer: site?.negotiationStage2Offer,
+        senderCompany: settings.senderCompany,
+        senderEmail,
+      }
+    );
+    return {
+      id: `inbox-s4-${reply.siteId}-${reply.messageId}`,
+      siteId: reply.siteId,
+      domainName,
+      toEmail: replyToEmail,
+      country: site?.country || 'Global',
+      category: site?.category || 'General',
+      language: 'en',
+      subject: email.subject,
+      body: email.body,
+      isFollowUp: false,
+      followUpNumber: 0,
+      isNegotiation: true,
+      negotiationStage: 4,
+      negotiationOffer: dealCandidatePrice,
+      dealPrice: dealCandidatePrice,
+      threadId,
+      replyMessageId: reply.messageId,
+      suggestionKind: 'negotiation',
+      approvalStatus: 'Pending Approval',
+      createdAtPKT: nowPKT,
+    };
+  }
+
+  // 2. Stage 3 (Best Discounted Rate)
+  const isStage3Candidate =
+    site &&
+    !site.negotiationStage3SentAtPKT &&
+    (stage === 'Open for Stage 3' ||
+      stage === 'Stage 3 — Best Rate Queued' ||
+      (Boolean(site.negotiationStage2SentAtPKT) &&
+        (stage === 'Awaiting Publisher Response' || stage === 'Counteroffer Received')));
+  if (isStage3Candidate) {
+    const email = buildStage3NegotiationEmail(
+      settings.senderName,
+      baseSubjectSource,
+      {
+        templateSubject: settings.stage3Subject,
+        templateBody: settings.stage3Body,
+        domainName,
+        siteName: site.siteName,
+        quotedPrice: site.quotedPrice,
+        stage1Offer: site.negotiationOffer,
+        stage2Offer: site.negotiationStage2Offer,
+        senderCompany: settings.senderCompany,
+        senderEmail,
+      }
+    );
+    return {
+      id: `inbox-s3-${reply.siteId}-${reply.messageId}`,
+      siteId: reply.siteId,
+      domainName,
+      toEmail: replyToEmail,
+      country: site.country,
+      category: site.category,
+      language: 'en',
+      subject: email.subject,
+      body: email.body,
+      isFollowUp: false,
+      followUpNumber: 0,
+      isNegotiation: true,
+      negotiationStage: 3,
+      negotiationOffer: 'Best Discounted Rate',
+      threadId,
+      replyMessageId: reply.messageId,
+      suggestionKind: 'negotiation',
+      approvalStatus: 'Pending Approval',
+      createdAtPKT: nowPKT,
+    };
+  }
+
+  // 3. Stage 2
+  const effectiveQuote = (site?.quotedPrice || reply.extractedPrice || '').trim();
+  const stage2Offer = calculateStage2Offer(effectiveQuote, settings);
+  const isStage2Candidate =
+    site &&
+    !site.negotiationStage2SentAtPKT &&
+    stage2Offer.valid &&
+    (stage === 'Awaiting Publisher Response' ||
+      stage === 'Counteroffer Received' ||
+      stage === 'Stage 1 — Response Received' ||
+      stage === 'Stage 2 — Second Offer Queued');
+  if (isStage2Candidate) {
+    const email = buildStage2NegotiationEmail(
+      stage2Offer.formattedOffer,
+      settings.senderName,
+      baseSubjectSource,
+      {
+        templateSubject: settings.stage2Subject,
+        templateBody: settings.stage2Body,
+        domainName,
+        siteName: site.siteName,
+        quotedPrice: effectiveQuote,
+        stage1Offer: site.negotiationOffer,
+        senderCompany: settings.senderCompany,
+        senderEmail,
+      }
+    );
+    return {
+      id: `inbox-s2-${reply.siteId}-${reply.messageId}`,
+      siteId: reply.siteId,
+      domainName,
+      toEmail: replyToEmail,
+      country: site.country,
+      category: site.category,
+      language: 'en',
+      subject: email.subject,
+      body: email.body,
+      isFollowUp: false,
+      followUpNumber: 0,
+      isNegotiation: true,
+      negotiationStage: 2,
+      negotiationOffer: stage2Offer.formattedOffer,
+      threadId,
+      replyMessageId: reply.messageId,
+      suggestionKind: 'negotiation',
+      approvalStatus: 'Pending Approval',
+      createdAtPKT: nowPKT,
+    };
+  }
+
+  // 4. Stage 1
+  const stage1Offer = calculateStage1Offer(effectiveQuote, settings);
+  const isStage1Candidate =
+    stage1Offer.valid &&
+    (stage === 'None' ||
+      stage === 'Initial Contact Sent' ||
+      stage === 'Stage 1 — Initial Offer Queued');
+  if (isStage1Candidate) {
+    const email = buildStage1NegotiationEmail(
+      stage1Offer.formattedOffer,
+      settings.senderName,
+      baseSubjectSource,
+      {
+        templateSubject: settings.stage1Subject,
+        templateBody: settings.stage1Body,
+        domainName,
+        siteName: site?.siteName,
+        quotedPrice: effectiveQuote,
+        senderCompany: settings.senderCompany,
+        senderEmail,
+      }
+    );
+    return {
+      id: `inbox-s1-${reply.siteId}-${reply.messageId}`,
+      siteId: reply.siteId,
+      domainName,
+      toEmail: replyToEmail,
+      country: site?.country || 'Global',
+      category: site?.category || 'General',
+      language: 'en',
+      subject: email.subject,
+      body: email.body,
+      isFollowUp: false,
+      followUpNumber: 0,
+      isNegotiation: true,
+      negotiationStage: 1,
+      negotiationOffer: stage1Offer.formattedOffer,
+      threadId,
+      replyMessageId: reply.messageId,
+      suggestionKind: 'negotiation',
+      approvalStatus: 'Pending Approval',
+      createdAtPKT: nowPKT,
+    };
+  }
+
+  // 5. Out-of-Office -> Follow-up suggestion
+  if (reply.classification === 'Out-of-Office' && site) {
+    const nextFollowUpNum = Math.min(2, (site.followUpCount || 0) + 1);
+    const text = buildFollowUpDraftText(
+      site,
+      nextFollowUpNum,
+      settings,
+      senderEmail
+    );
+    return {
+      id: `inbox-ooo-${reply.siteId}-${reply.messageId}`,
+      siteId: reply.siteId,
+      domainName,
+      toEmail: replyToEmail,
+      country: site.country,
+      category: site.category,
+      language: 'en',
+      subject: formatThreadReplySubject(baseSubjectSource, text.subject),
+      body: text.body,
+      isFollowUp: true,
+      followUpNumber: nextFollowUpNum,
+      threadId,
+      replyMessageId: reply.messageId,
+      suggestionKind: 'followup',
+      approvalStatus: 'Pending Approval',
+      createdAtPKT: nowPKT,
+    };
+  }
+
+  // 6. Interested / general reply -> ask for rates & requirements
+  const replyText = buildInterestedReplyDraftText(site, reply, settings);
+  return {
+    id: `inbox-reply-${reply.siteId}-${reply.messageId}`,
+    siteId: reply.siteId,
+    domainName,
+    toEmail: replyToEmail,
+    country: site?.country || 'Global',
+    category: site?.category || 'General',
+    language: 'en',
+    subject: replyText.subject,
+    body: replyText.body,
+    isFollowUp: false,
+    followUpNumber: 0,
+    threadId,
+    replyMessageId: reply.messageId,
+    suggestionKind: 'reply',
+    approvalStatus: 'Pending Approval',
+    createdAtPKT: nowPKT,
   };
 }
 
@@ -425,7 +777,7 @@ export function deduplicateAndBuildRows(
       termsOffered: '',
       nextFollowUpDate: '',
       fitScore: 'Unscored',
-      language: 'other',
+      language: 'en',
       gmailThreadId: '',
       gmailMessageId: '',
       senderAccount: '',
@@ -676,14 +1028,14 @@ export function exportOutreachExcel(
       'Contact Email': s.contactEmail,
       'Secondary Emails': s.secondaryEmails,
       'Research Status': s.researchStatus,
-      Language: s.language,
+      Language: 'en',
       'Email Sent Date (PKT)': s.emailSentDate,
       'Email Status': s.emailStatus,
       Remarks: s.remarks,
       'Reply Status': s.replyStatus,
       'Quoted Price': s.quotedPrice,
-      'Stage 1 Offer (20%)': s.negotiationOffer || '',
-      'Stage 2 Offer (35%)': s.negotiationStage2Offer || '',
+      'Stage 1 Offer': s.negotiationOffer || '',
+      'Stage 2 Offer': s.negotiationStage2Offer || '',
       'Stage 3 Quoted Rate': s.negotiationStage3Rate || '',
       'Publisher Counteroffer': s.publisherCounteroffer || '',
       'Negotiation Stage': s.negotiationStage || 'None',
@@ -797,8 +1149,8 @@ export function exportOutreachCsv(sites: WebsiteRow[]): void {
     Remarks: s.remarks,
     'Reply Status': s.replyStatus,
     'Quoted Price': s.quotedPrice,
-    'Stage 1 Offer (20%)': s.negotiationOffer || '',
-    'Stage 2 Offer (35%)': s.negotiationStage2Offer || '',
+    'Stage 1 Offer': s.negotiationOffer || '',
+    'Stage 2 Offer': s.negotiationStage2Offer || '',
     'Stage 3 Quoted Rate': s.negotiationStage3Rate || '',
     'Publisher Counteroffer': s.publisherCounteroffer || '',
     'Negotiation Stage': s.negotiationStage || 'None',

@@ -18,6 +18,7 @@ import type {
   ActivityLogEntry,
   EmailStatus,
   OriginalDataRow,
+  OutreachSettings,
   ReplyStatus,
   ResearchStatus,
   WebsiteRow,
@@ -32,6 +33,7 @@ interface WebsitesTableViewProps {
   sites: WebsiteRow[];
   originalRows: OriginalDataRow[];
   activityLog: ActivityLogEntry[];
+  settings?: OutreachSettings;
   syncingSheet: boolean;
   savingFinalResults?: boolean;
   isResearching?: boolean;
@@ -50,6 +52,7 @@ export const WebsitesTableView: React.FC<WebsitesTableViewProps> = ({
   sites,
   originalRows,
   activityLog,
+  settings,
   syncingSheet,
   savingFinalResults = false,
   isResearching = false,
@@ -74,7 +77,11 @@ export const WebsitesTableView: React.FC<WebsitesTableViewProps> = ({
   const [editingSite, setEditingSite] = useState<WebsiteRow | null>(null);
   const [detectingAiCategories, setDetectingAiCategories] = useState(false);
   const [historySite, setHistorySite] = useState<WebsiteRow | null>(null);
+  const [expandedOriginalHistoryIds, setExpandedOriginalHistoryIds] = useState<Record<string, boolean>>({});
   const [showOriginalTab, setShowOriginalTab] = useState(false);
+
+  const stage1Pct = settings?.stage1Percent ?? 20;
+  const stage2Pct = settings?.stage2Percent ?? 35;
 
   const isArchivedSite = (s: WebsiteRow) =>
     s.negotiationStage === 'Spreadsheet Archived' || Boolean(s.spreadsheetVerifiedAtPKT);
@@ -183,6 +190,9 @@ export const WebsitesTableView: React.FC<WebsitesTableViewProps> = ({
       dealConfirmedAtPKT: editingSite.dealConfirmedAtPKT || '',
       termsOffered: editingSite.termsOffered,
       remarks: editingSite.remarks,
+      siteName: editingSite.siteName || '',
+      fitScore: editingSite.fitScore || 'Unscored',
+      qualityAnalysis: editingSite.qualityAnalysis || '',
       aiOverview: editingSite.aiOverview,
       categorySource: editingSite.categorySource,
       searchQueries: editingSite.searchQueries,
@@ -483,8 +493,8 @@ export const WebsitesTableView: React.FC<WebsitesTableViewProps> = ({
                       <th className="px-3 py-2.5 font-medium">Sent Date (PKT)</th>
                       <th className="px-3 py-2.5 font-medium">Reply Status</th>
                       <th className="px-3 py-2.5 font-medium text-right">Quoted Price</th>
-                      <th className="px-3 py-2.5 font-medium text-right">Stage 1 (20%)</th>
-                      <th className="px-3 py-2.5 font-medium text-right">Stage 2 (35%)</th>
+                      <th className="px-3 py-2.5 font-medium text-right">Stage 1 ({stage1Pct}%)</th>
+                      <th className="px-3 py-2.5 font-medium text-right">Stage 2 ({stage2Pct}%)</th>
                       <th className="px-3 py-2.5 font-medium text-right">Stage 3 / Counter</th>
                       <th className="px-3 py-2.5 font-medium">Negotiation</th>
                       <th className="px-3 py-2.5 font-medium text-right">Final Price</th>
@@ -553,6 +563,10 @@ export const WebsitesTableView: React.FC<WebsitesTableViewProps> = ({
                               <ExternalLink className="h-3 w-3" />
                             </a>
                           </div>
+                          {s.siteName &&
+                            s.siteName.toLowerCase() !== s.domainName.toLowerCase() && (
+                              <p className="text-[11px] text-slate-500">{s.siteName}</p>
+                            )}
                         </td>
                         <td className="px-3 py-2.5 text-slate-700">{s.country}</td>
                         <td className="min-w-[180px] max-w-xs px-3 py-2.5">
@@ -773,6 +787,20 @@ export const WebsitesTableView: React.FC<WebsitesTableViewProps> = ({
 
             <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2">
               <div>
+                <label className="block text-xs font-medium text-slate-700">
+                  Website Name
+                </label>
+                <input
+                  type="text"
+                  value={editingSite.siteName || ''}
+                  onChange={(e) =>
+                    setEditingSite({ ...editingSite, siteName: e.target.value })
+                  }
+                  placeholder={editingSite.domainName}
+                  className="mt-1 w-full rounded-md border border-slate-200 px-3 py-1.5 text-sm"
+                />
+              </div>
+              <div>
                 <label className="block text-xs font-medium text-slate-700">Country</label>
                 <input
                   type="text"
@@ -850,6 +878,13 @@ export const WebsitesTableView: React.FC<WebsitesTableViewProps> = ({
                                         : updated.country,
                                     categories: merged,
                                     category: formatCategoriesString(merged),
+                                    siteName: updated.siteName || prev.siteName,
+                                    fitScore:
+                                      updated.fitScore && updated.fitScore !== 'Unscored'
+                                        ? updated.fitScore
+                                        : prev.fitScore,
+                                    qualityAnalysis:
+                                      updated.qualityAnalysis || prev.qualityAnalysis,
                                     aiOverview: updated.aiOverview || prev.aiOverview,
                                     categorySource:
                                       updated.categorySource || prev.categorySource,
@@ -1089,7 +1124,7 @@ export const WebsitesTableView: React.FC<WebsitesTableViewProps> = ({
               </div>
               <div>
                 <label className="block text-xs font-medium text-slate-700">
-                  Stage 1 Offer (20%)
+                  Stage 1 Offer ({stage1Pct}%)
                 </label>
                 <input
                   type="text"
@@ -1097,13 +1132,13 @@ export const WebsitesTableView: React.FC<WebsitesTableViewProps> = ({
                   onChange={(e) =>
                     setEditingSite({ ...editingSite, negotiationOffer: e.target.value })
                   }
-                  placeholder="Auto-calculated (20%)"
+                  placeholder={`Auto-calculated (${stage1Pct}%)`}
                   className="mt-1 w-full rounded-md border border-slate-200 px-3 py-1.5 text-sm"
                 />
               </div>
               <div>
                 <label className="block text-xs font-medium text-slate-700">
-                  Stage 2 Offer (35%)
+                  Stage 2 Offer ({stage2Pct}%)
                 </label>
                 <input
                   type="text"
@@ -1114,7 +1149,7 @@ export const WebsitesTableView: React.FC<WebsitesTableViewProps> = ({
                       negotiationStage2Offer: e.target.value,
                     })
                   }
-                  placeholder="Auto-calculated (35%)"
+                  placeholder={`Auto-calculated (${stage2Pct}%)`}
                   className="mt-1 w-full rounded-md border border-slate-200 px-3 py-1.5 text-sm"
                 />
               </div>
@@ -1226,6 +1261,38 @@ export const WebsitesTableView: React.FC<WebsitesTableViewProps> = ({
                 />
               </div>
               <div className="sm:col-span-2">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="block text-xs font-medium text-slate-700">
+                    Relevance &amp; Quality Analysis
+                  </label>
+                  {editingSite.fitScore && editingSite.fitScore !== 'Unscored' && (
+                    <span
+                      className={`rounded px-2 py-0.5 text-[11px] font-medium ${
+                        editingSite.fitScore === 'High-Fit'
+                          ? 'bg-emerald-50 text-emerald-800'
+                          : editingSite.fitScore === 'Medium-Fit'
+                            ? 'bg-amber-50 text-amber-800'
+                            : 'bg-rose-50 text-rose-800'
+                      }`}
+                    >
+                      {editingSite.fitScore}
+                    </span>
+                  )}
+                </div>
+                <textarea
+                  rows={2}
+                  value={editingSite.qualityAnalysis || ''}
+                  onChange={(e) =>
+                    setEditingSite({
+                      ...editingSite,
+                      qualityAnalysis: e.target.value,
+                    })
+                  }
+                  placeholder="Gemini editorial relevance & quality notes"
+                  className="mt-1 w-full rounded-md border border-slate-200 px-3 py-1.5 text-sm"
+                />
+              </div>
+              <div className="sm:col-span-2">
                 <label className="block text-xs font-medium text-slate-700">Remarks</label>
                 <textarea
                   rows={2}
@@ -1306,13 +1373,13 @@ export const WebsitesTableView: React.FC<WebsitesTableViewProps> = ({
                 </p>
               </div>
               <div>
-                <p className="text-[10px] uppercase text-slate-500">Stage 1 (20%)</p>
+                <p className="text-[10px] uppercase text-slate-500">Stage 1 ({stage1Pct}%)</p>
                 <p className="font-mono-tabular font-semibold text-blue-700">
                   {historySite.negotiationOffer || '—'}
                 </p>
               </div>
               <div>
-                <p className="text-[10px] uppercase text-slate-500">Stage 2 (35%)</p>
+                <p className="text-[10px] uppercase text-slate-500">Stage 2 ({stage2Pct}%)</p>
                 <p className="font-mono-tabular font-semibold text-slate-800">
                   {historySite.negotiationStage2Offer || '—'}
                 </p>
@@ -1337,42 +1404,92 @@ export const WebsitesTableView: React.FC<WebsitesTableViewProps> = ({
 
             <div className="flex-1 space-y-4 overflow-y-auto px-6 py-5">
               {historySite.emailHistory && historySite.emailHistory.length > 0 ? (
-                historySite.emailHistory.map((entry, idx) => (
-                  <div
-                    key={entry.id || `${idx}-${entry.timestampPKT}`}
-                    className={`rounded-lg border p-4 text-xs ${
-                      entry.direction === 'Outgoing'
-                        ? 'border-blue-200 bg-blue-50/40'
-                        : 'border-emerald-200 bg-emerald-50/40'
-                    }`}
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200/70 pb-2">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span
-                          className={`rounded px-2 py-0.5 text-[10px] font-semibold ${
-                            entry.direction === 'Outgoing'
-                              ? 'bg-blue-700 text-white'
-                              : 'bg-emerald-700 text-white'
-                          }`}
-                        >
-                          {entry.direction} · {entry.stageLabel}
-                        </span>
-                        <span className="font-mono-tabular text-[11px] text-slate-600">
-                          {entry.fromEmail} → {entry.toEmail}
-                        </span>
+                historySite.emailHistory.map((entry, idx) => {
+                  const entryKey = entry.id || `${idx}-${entry.timestampPKT}`;
+                  const hasEntryTranslation = Boolean(
+                    entry.translatedBody && entry.translatedBody.trim()
+                  );
+                  const showEntryOrig = Boolean(expandedOriginalHistoryIds[entryKey]);
+                  const displaySubject = hasEntryTranslation
+                    ? entry.translatedSubject || entry.subject
+                    : entry.subject;
+                  const displayBody = hasEntryTranslation
+                    ? entry.translatedBody!
+                    : entry.body;
+
+                  return (
+                    <div
+                      key={entryKey}
+                      className={`rounded-lg border p-4 text-xs ${
+                        entry.direction === 'Outgoing'
+                          ? 'border-blue-200 bg-blue-50/40'
+                          : 'border-emerald-200 bg-emerald-50/40'
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200/70 pb-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span
+                            className={`rounded px-2 py-0.5 text-[10px] font-semibold ${
+                              entry.direction === 'Outgoing'
+                                ? 'bg-blue-700 text-white'
+                                : 'bg-emerald-700 text-white'
+                            }`}
+                          >
+                            {entry.direction} · {entry.stageLabel}
+                          </span>
+                          <span className="font-mono-tabular text-[11px] text-slate-600">
+                            {entry.fromEmail} → {entry.toEmail}
+                          </span>
+                          {hasEntryTranslation && (
+                            <span className="rounded bg-white/80 px-2 py-0.5 text-[10px] font-medium text-emerald-800">
+                              English Translation
+                              {entry.detectedLanguage ? ` (from ${entry.detectedLanguage})` : ''}
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-2">
+                          {hasEntryTranslation && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedOriginalHistoryIds((prev) => ({
+                                  ...prev,
+                                  [entryKey]: !prev[entryKey],
+                                }))
+                              }
+                              className="rounded border border-slate-200 bg-white px-2 py-0.5 text-[10px] font-medium text-slate-700 hover:bg-slate-50"
+                            >
+                              {showEntryOrig ? 'Hide Original' : 'View Original'}
+                            </button>
+                          )}
+                          <span className="font-mono-tabular text-[11px] text-slate-500">
+                            {entry.timestampPKT}
+                          </span>
+                        </div>
                       </div>
-                      <span className="font-mono-tabular text-[11px] text-slate-500">
-                        {entry.timestampPKT}
-                      </span>
+                      <p className="mt-2 font-medium text-slate-900">
+                        Subject: {displaySubject}
+                      </p>
+                      <pre className="mt-2 whitespace-pre-wrap font-sans text-xs leading-relaxed text-slate-700">
+                        {displayBody}
+                      </pre>
+                      {hasEntryTranslation && showEntryOrig && (
+                        <div className="mt-3 rounded border border-slate-200 bg-white p-3">
+                          <p className="text-[11px] font-semibold text-slate-700">
+                            Original Message
+                            {entry.detectedLanguage ? ` (${entry.detectedLanguage})` : ''}
+                          </p>
+                          <p className="mt-1 font-medium text-slate-800">
+                            Subject: {entry.subject}
+                          </p>
+                          <pre className="mt-1 whitespace-pre-wrap font-sans text-xs leading-relaxed text-slate-600">
+                            {entry.body}
+                          </pre>
+                        </div>
+                      )}
                     </div>
-                    <p className="mt-2 font-medium text-slate-900">
-                      Subject: {entry.subject}
-                    </p>
-                    <pre className="mt-2 whitespace-pre-wrap font-sans text-xs leading-relaxed text-slate-700">
-                      {entry.body}
-                    </pre>
-                  </div>
-                ))
+                  );
+                })
               ) : (
                 <div className="space-y-3 text-xs">
                   {historySite.initialEmailBody && (
@@ -1386,7 +1503,7 @@ export const WebsitesTableView: React.FC<WebsitesTableViewProps> = ({
                   {historySite.stage1EmailBody && (
                     <div className="rounded-lg border border-blue-200 bg-blue-50/40 p-4">
                       <p className="font-semibold text-blue-900">
-                        Stage 1 Negotiation Email (20%)
+                        Stage 1 Negotiation Email ({stage1Pct}%)
                       </p>
                       <pre className="mt-2 whitespace-pre-wrap font-sans text-slate-700">
                         {historySite.stage1EmailBody}
@@ -1396,7 +1513,7 @@ export const WebsitesTableView: React.FC<WebsitesTableViewProps> = ({
                   {historySite.stage2EmailBody && (
                     <div className="rounded-lg border border-blue-200 bg-blue-50/40 p-4">
                       <p className="font-semibold text-blue-900">
-                        Stage 2 Negotiation Email (35%)
+                        Stage 2 Negotiation Email ({stage2Pct}%)
                       </p>
                       <pre className="mt-2 whitespace-pre-wrap font-sans text-slate-700">
                         {historySite.stage2EmailBody}

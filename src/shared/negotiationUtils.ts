@@ -5,9 +5,89 @@ export interface NegotiationOfferResult {
   numericOffer: number | null;
   formattedOffer: string;
   currency: string;
+  usedMinimumFloor?: boolean;
 }
 
 export type Stage1OfferResult = NegotiationOfferResult;
+
+export interface PricingConfig {
+  stage1Percent: number;
+  stage2Percent: number;
+  stage1MinPrice: number;
+  stage2Increment: number;
+}
+
+export const DEFAULT_PRICING_CONFIG: PricingConfig = {
+  stage1Percent: 20,
+  stage2Percent: 35,
+  stage1MinPrice: 10,
+  stage2Increment: 5,
+};
+
+export interface NegotiationTemplateOptions {
+  templateSubject?: string;
+  templateBody?: string;
+  domainName?: string;
+  siteName?: string;
+  quotedPrice?: string;
+  stage1Offer?: string;
+  stage2Offer?: string;
+  senderCompany?: string;
+  senderEmail?: string;
+}
+
+export const DEFAULT_STAGE_TEMPLATES = {
+  stage1Subject: 'Publishing Rate Negotiation',
+  stage1Body: `Hi,
+
+Thank you for sharing your publishing rates.
+
+We're interested in establishing a long-term collaboration with your website. Would you be willing to offer this placement for {{offerPrice}}?
+
+We regularly work with publishers and have clients across different industries. We would appreciate the opportunity to build a mutually beneficial, ongoing partnership.
+
+Looking forward to hearing from you.
+
+Best regards,
+{{senderName}}`,
+  stage2Subject: 'Long-Term Publishing Collaboration',
+  stage2Body: `Hi,
+
+I'm interested in adding your website to my publisher database and bringing you regular guest post orders.
+
+I can offer {{offerPrice}} per post and look forward to building a lasting collaboration.
+
+These rates would allow me to promote your website to my clients and potentially bring you recurring orders over time.
+
+I look forward to hearing your best offer.
+
+Best regards,
+{{senderName}}`,
+  stage3Subject: 'Long-Term Publishing Cooperation — Best Discounted Rate',
+  stage3Body: `Hi,
+
+Could you please offer me your best discounted rate for long-term cooperation?
+
+These rates would allow me to promote your website to my clients and potentially bring you recurring orders over time.
+
+I look forward to receiving your best offer.
+
+Best regards,
+{{senderName}}`,
+  dealConfirmationSubject: 'Deal Confirmation — {{domain}}',
+  dealConfirmationBody: `Hi,
+
+We agree to the rate of {{dealPrice}} per post, including a do-follow backlink on your website, {{domain}}.
+
+I'll send you my first article shortly, ensuring that it is relevant to your website and meets your editorial guidelines.
+
+Payment will be made via PayPal or Payoneer once the article is published and you provide the live link.
+
+Could you also please share a sample of a previously published guest post and an alternative contact method, such as WhatsApp, for easier communication?
+
+Best regards,
+{{senderName}}`,
+} as const;
 
 const CURRENCY_SYMBOLS = ['$', '€', '£', '¥', '₹'];
 const CURRENCY_CODES = [
@@ -67,6 +147,78 @@ function detectCurrency(raw: string): { symbol: string; code: string } {
   return { symbol: '$', code: '' };
 }
 
+function formatOfferCurrency(amount: number, symbol: string, code: string): string {
+  const rounded = Math.round(amount * 100) / 100;
+  const amountText =
+    Math.abs(rounded - Math.round(rounded)) < 0.005
+      ? String(Math.round(rounded))
+      : rounded.toFixed(2);
+  return symbol ? `${symbol}${amountText}` : `${amountText} ${code}`;
+}
+
+export function resolvePricingConfig(config?: Partial<PricingConfig>): PricingConfig {
+  const s1Pct = Number(config?.stage1Percent);
+  const s2Pct = Number(config?.stage2Percent);
+  const minP = Number(config?.stage1MinPrice);
+  const inc = Number(config?.stage2Increment);
+
+  return {
+    stage1Percent:
+      Number.isFinite(s1Pct) && s1Pct > 0 && s1Pct <= 100
+        ? s1Pct
+        : DEFAULT_PRICING_CONFIG.stage1Percent,
+    stage2Percent:
+      Number.isFinite(s2Pct) && s2Pct > 0 && s2Pct <= 100
+        ? s2Pct
+        : DEFAULT_PRICING_CONFIG.stage2Percent,
+    stage1MinPrice:
+      Number.isFinite(minP) && minP >= 0 ? minP : DEFAULT_PRICING_CONFIG.stage1MinPrice,
+    stage2Increment:
+      Number.isFinite(inc) && inc >= 0 ? inc : DEFAULT_PRICING_CONFIG.stage2Increment,
+  };
+}
+
+export function resolveWebsiteGreetingName(
+  siteName?: string,
+  domainName?: string
+): string {
+  const rawName = (siteName || '').replace(/\s+/g, ' ').trim();
+  if (!rawName) return 'there';
+
+  const normalizedName = rawName.toLowerCase();
+  if (
+    normalizedName === 'unknown' ||
+    normalizedName === 'not found' ||
+    normalizedName === 'n/a' ||
+    normalizedName === 'na' ||
+    normalizedName === 'none' ||
+    normalizedName === '-'
+  ) {
+    return 'there';
+  }
+
+  const cleanDomain = (domainName || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\/\//, '')
+    .replace(/^www\./, '')
+    .replace(/\/.*$/, '');
+  const normalizedNameNoProto = normalizedName
+    .replace(/^https?:\/\//, '')
+    .replace(/^www\./, '')
+    .replace(/\/.*$/, '');
+
+  // Never use the raw domain string (e.g., outreachdesk.com) as the greeting name
+  if (cleanDomain && normalizedNameNoProto === cleanDomain) {
+    return 'there';
+  }
+  if (/^[a-z0-9-]+(\.[a-z0-9-]+)+$/i.test(rawName)) {
+    return 'there';
+  }
+
+  return rawName;
+}
+
 export function calculateOfferPercentage(
   originalQuotedPrice: string,
   percentage: number
@@ -85,15 +237,8 @@ export function calculateOfferPercentage(
   }
 
   const numericOffer = Math.round(numericQuote * percentage * 100) / 100;
-  const amountText =
-    Math.abs(numericOffer - Math.round(numericOffer)) < 0.005
-      ? String(Math.round(numericOffer))
-      : numericOffer.toFixed(2);
-
   const { symbol, code } = detectCurrency(originalQuote);
-  const formattedOffer = symbol
-    ? `${symbol}${amountText}`
-    : `${amountText} ${code}`;
+  const formattedOffer = formatOfferCurrency(numericOffer, symbol, code);
 
   return {
     valid: true,
@@ -105,92 +250,193 @@ export function calculateOfferPercentage(
   };
 }
 
-export function calculateStage1Offer(quotedPrice: string): NegotiationOfferResult {
-  return calculateOfferPercentage(quotedPrice, 0.2);
+export function calculateStage1Offer(
+  quotedPrice: string,
+  pricingConfig?: Partial<PricingConfig>
+): NegotiationOfferResult {
+  const originalQuote = (quotedPrice || '').trim();
+  const numericQuote = parseNumericAmount(originalQuote);
+  if (numericQuote === null) {
+    return {
+      valid: false,
+      originalQuote,
+      numericQuote: null,
+      numericOffer: null,
+      formattedOffer: '',
+      currency: '',
+    };
+  }
+
+  const cfg = resolvePricingConfig(pricingConfig);
+  const rawStage1 = Math.round(numericQuote * (cfg.stage1Percent / 100) * 100) / 100;
+  const usedMinimumFloor = rawStage1 < cfg.stage1MinPrice;
+  const finalNumeric = usedMinimumFloor
+    ? Math.round(cfg.stage1MinPrice * 100) / 100
+    : rawStage1;
+
+  const { symbol, code } = detectCurrency(originalQuote);
+  return {
+    valid: true,
+    originalQuote,
+    numericQuote,
+    numericOffer: finalNumeric,
+    formattedOffer: formatOfferCurrency(finalNumeric, symbol, code),
+    currency: symbol || code,
+    usedMinimumFloor,
+  };
 }
 
 export function calculateStage2Offer(
-  originalQuotedPrice: string
+  originalQuotedPrice: string,
+  pricingConfig?: Partial<PricingConfig>
 ): NegotiationOfferResult {
-  // Always calculate Stage 2 at 35% of the publisher's ORIGINAL quoted price
-  return calculateOfferPercentage(originalQuotedPrice, 0.35);
+  const originalQuote = (originalQuotedPrice || '').trim();
+  const numericQuote = parseNumericAmount(originalQuote);
+  if (numericQuote === null) {
+    return {
+      valid: false,
+      originalQuote,
+      numericQuote: null,
+      numericOffer: null,
+      formattedOffer: '',
+      currency: '',
+    };
+  }
+
+  const cfg = resolvePricingConfig(pricingConfig);
+  const rawStage1 = Math.round(numericQuote * (cfg.stage1Percent / 100) * 100) / 100;
+  const usedMinimumFloor = rawStage1 < cfg.stage1MinPrice;
+
+  // If Stage 1 percentage falls below minimum default price, Stage 1 = min price and Stage 2 = Stage 1 + increment
+  const finalNumeric = usedMinimumFloor
+    ? Math.round((cfg.stage1MinPrice + cfg.stage2Increment) * 100) / 100
+    : Math.round(numericQuote * (cfg.stage2Percent / 100) * 100) / 100;
+
+  const { symbol, code } = detectCurrency(originalQuote);
+  return {
+    valid: true,
+    originalQuote,
+    numericQuote,
+    numericOffer: finalNumeric,
+    formattedOffer: formatOfferCurrency(finalNumeric, symbol, code),
+    currency: symbol || code,
+    usedMinimumFloor,
+  };
+}
+
+function applyNegotiationPlaceholders(
+  template: string,
+  values: {
+    offerPrice?: string;
+    stage1Offer?: string;
+    stage2Offer?: string;
+    dealPrice?: string;
+    quotedPrice?: string;
+    domainName?: string;
+    siteName?: string;
+    senderName?: string;
+    senderCompany?: string;
+    senderEmail?: string;
+  }
+): string {
+  const cleanDomain = (values.domainName || '').trim();
+  const greetingName = resolveWebsiteGreetingName(values.siteName, cleanDomain);
+  const displaySiteName =
+    greetingName !== 'there' ? greetingName : cleanDomain || 'Editorial Team';
+  const cleanSender = (values.senderName || 'Benjamin Walker').trim() || 'Benjamin Walker';
+
+  return template
+    .replace(/\{\{offerPrice\}\}/gi, values.offerPrice || values.dealPrice || '')
+    .replace(/\{\{stage1Offer\}\}/gi, values.stage1Offer || values.offerPrice || '')
+    .replace(/\{\{stage2Offer\}\}/gi, values.stage2Offer || values.offerPrice || '')
+    .replace(/\{\{dealPrice\}\}/gi, values.dealPrice || values.offerPrice || '')
+    .replace(/\{\{finalPrice\}\}/gi, values.dealPrice || values.offerPrice || '')
+    .replace(/\{\{quotedPrice\}\}/gi, values.quotedPrice || '')
+    .replace(/\{\{domain\}\}/gi, cleanDomain)
+    .replace(/\[Domain Name\]/gi, cleanDomain)
+    .replace(/\{\{websiteName\}\}/gi, displaySiteName)
+    .replace(/\{\{siteName\}\}/gi, displaySiteName)
+    .replace(/\{\{greetingName\}\}/gi, greetingName)
+    .replace(/\{\{senderName\}\}/gi, cleanSender)
+    .replace(/\{\{senderCompany\}\}/gi, values.senderCompany || 'Editorial Outreach Desk')
+    .replace(/\{\{senderEmail\}\}/gi, values.senderEmail || '');
 }
 
 export function buildStage1NegotiationEmail(
   initialOffer: string,
   senderName = 'Benjamin Walker',
-  threadSubject?: string
+  threadSubject?: string,
+  options?: NegotiationTemplateOptions
 ): { subject: string; body: string } {
-  const cleanName = (senderName || 'Benjamin Walker').trim() || 'Benjamin Walker';
-  const subject = formatThreadReplySubject(
-    threadSubject,
-    'Publishing Rate Negotiation'
-  );
+  const rawSubject = options?.templateSubject?.trim() || DEFAULT_STAGE_TEMPLATES.stage1Subject;
+  const rawBody = options?.templateBody?.trim() || DEFAULT_STAGE_TEMPLATES.stage1Body;
+  const values = {
+    offerPrice: initialOffer,
+    stage1Offer: initialOffer,
+    quotedPrice: options?.quotedPrice,
+    domainName: options?.domainName,
+    siteName: options?.siteName,
+    senderName,
+    senderCompany: options?.senderCompany,
+    senderEmail: options?.senderEmail,
+  };
+  const fallbackSubject = applyNegotiationPlaceholders(rawSubject, values);
+  const subject = formatThreadReplySubject(threadSubject, fallbackSubject);
   return {
     subject,
-    body: `Hi,
-
-Thank you for sharing your publishing rates.
-
-We're interested in establishing a long-term collaboration with your website. Would you be willing to offer this placement for ${initialOffer}?
-
-We regularly work with publishers and have clients across different industries. We would appreciate the opportunity to build a mutually beneficial, ongoing partnership.
-
-Looking forward to hearing from you.
-
-Best regards,
-${cleanName}`,
+    body: applyNegotiationPlaceholders(rawBody, values),
   };
 }
 
 export function buildStage2NegotiationEmail(
   stage2Price: string,
   senderName = 'Benjamin Walker',
-  threadSubject?: string
+  threadSubject?: string,
+  options?: NegotiationTemplateOptions
 ): { subject: string; body: string } {
-  const cleanName = (senderName || 'Benjamin Walker').trim() || 'Benjamin Walker';
-  const subject = formatThreadReplySubject(
-    threadSubject,
-    'Long-Term Publishing Collaboration'
-  );
+  const rawSubject = options?.templateSubject?.trim() || DEFAULT_STAGE_TEMPLATES.stage2Subject;
+  const rawBody = options?.templateBody?.trim() || DEFAULT_STAGE_TEMPLATES.stage2Body;
+  const values = {
+    offerPrice: stage2Price,
+    stage2Offer: stage2Price,
+    stage1Offer: options?.stage1Offer,
+    quotedPrice: options?.quotedPrice,
+    domainName: options?.domainName,
+    siteName: options?.siteName,
+    senderName,
+    senderCompany: options?.senderCompany,
+    senderEmail: options?.senderEmail,
+  };
+  const fallbackSubject = applyNegotiationPlaceholders(rawSubject, values);
+  const subject = formatThreadReplySubject(threadSubject, fallbackSubject);
   return {
     subject,
-    body: `Hi,
-
-I'm interested in adding your website to my publisher database and bringing you regular guest post orders.
-
-I can offer ${stage2Price} per post and look forward to building a lasting collaboration.
-
-These rates would allow me to promote your website to my clients and potentially bring you recurring orders over time.
-
-I look forward to hearing your best offer.
-
-Best regards,
-${cleanName}`,
+    body: applyNegotiationPlaceholders(rawBody, values),
   };
 }
 
 export function buildStage3NegotiationEmail(
   senderName = 'Benjamin Walker',
-  threadSubject?: string
+  threadSubject?: string,
+  options?: NegotiationTemplateOptions
 ): { subject: string; body: string } {
-  const cleanName = (senderName || 'Benjamin Walker').trim() || 'Benjamin Walker';
-  const subject = formatThreadReplySubject(
-    threadSubject,
-    'Long-Term Publishing Cooperation — Best Discounted Rate'
-  );
+  const rawSubject = options?.templateSubject?.trim() || DEFAULT_STAGE_TEMPLATES.stage3Subject;
+  const rawBody = options?.templateBody?.trim() || DEFAULT_STAGE_TEMPLATES.stage3Body;
+  const values = {
+    quotedPrice: options?.quotedPrice,
+    stage1Offer: options?.stage1Offer,
+    stage2Offer: options?.stage2Offer,
+    domainName: options?.domainName,
+    siteName: options?.siteName,
+    senderName,
+    senderCompany: options?.senderCompany,
+    senderEmail: options?.senderEmail,
+  };
+  const fallbackSubject = applyNegotiationPlaceholders(rawSubject, values);
+  const subject = formatThreadReplySubject(threadSubject, fallbackSubject);
   return {
     subject,
-    body: `Hi,
-
-Could you please offer me your best discounted rate for long-term cooperation?
-
-These rates would allow me to promote your website to my clients and potentially bring you recurring orders over time.
-
-I look forward to receiving your best offer.
-
-Best regards,
-${cleanName}`,
+    body: applyNegotiationPlaceholders(rawBody, values),
   };
 }
 
@@ -198,27 +444,30 @@ export function buildDealConfirmationEmail(
   dealPrice: string,
   domainName: string,
   senderName = 'Benjamin Walker',
-  threadSubject?: string
+  threadSubject?: string,
+  options?: NegotiationTemplateOptions
 ): { subject: string; body: string } {
-  const cleanName = (senderName || 'Benjamin Walker').trim() || 'Benjamin Walker';
-  const subject = formatThreadReplySubject(
-    threadSubject,
-    `Deal Confirmation — ${domainName}`
-  );
+  const rawSubject =
+    options?.templateSubject?.trim() || DEFAULT_STAGE_TEMPLATES.dealConfirmationSubject;
+  const rawBody =
+    options?.templateBody?.trim() || DEFAULT_STAGE_TEMPLATES.dealConfirmationBody;
+  const values = {
+    dealPrice,
+    offerPrice: dealPrice,
+    quotedPrice: options?.quotedPrice,
+    stage1Offer: options?.stage1Offer,
+    stage2Offer: options?.stage2Offer,
+    domainName: options?.domainName || domainName,
+    siteName: options?.siteName,
+    senderName,
+    senderCompany: options?.senderCompany,
+    senderEmail: options?.senderEmail,
+  };
+  const fallbackSubject = applyNegotiationPlaceholders(rawSubject, values);
+  const subject = formatThreadReplySubject(threadSubject, fallbackSubject);
   return {
     subject,
-    body: `Hi,
-
-We agree to the rate of ${dealPrice} per post, including a do-follow backlink on your website, ${domainName}.
-
-I'll send you my first article shortly, ensuring that it is relevant to your website and meets your editorial guidelines.
-
-Payment will be made via PayPal or Payoneer once the article is published and you provide the live link.
-
-Could you also please share a sample of a previously published guest post and an alternative contact method, such as WhatsApp, for easier communication?
-
-Best regards,
-${cleanName}`,
+    body: applyNegotiationPlaceholders(rawBody, values),
   };
 }
 

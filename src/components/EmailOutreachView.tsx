@@ -12,14 +12,14 @@ import {
   Send,
   ShieldAlert,
   SkipForward,
+  Sparkles,
   Square,
 } from 'lucide-react';
 import { getRecipientBusinessHoursInfo } from '../shared/timezone.ts';
-import { DEFAULT_SETTINGS, personalizeTemplate } from '../services/outreachUtils.ts';
+import { DEFAULT_SETTINGS } from '../services/outreachUtils.ts';
 import type {
   OutreachDraft,
   OutreachSettings,
-  SiteLanguage,
   WebsiteRow,
 } from '../shared/types.ts';
 
@@ -34,9 +34,13 @@ interface EmailOutreachViewProps {
   sendingDraftId: string | null;
   isSendingQueue: boolean;
   queueCountdownSec: number | null;
+  generatingAiDraftId?: string | null;
+  isGeneratingAiBatch?: boolean;
   onLoadGmailDraft: () => void;
   onUpdateSettings: (patch: Partial<OutreachSettings>) => void;
   onGenerateDrafts: () => void;
+  onGenerateAiDrafts?: () => void;
+  onGenerateAiDraftSingle?: (draft: OutreachDraft) => Promise<void> | void;
   onUpdateDraft: (draftId: string, patch: Partial<OutreachDraft>) => void;
   onApproveDraft: (draftId: string) => void;
   onSkipDraft: (draftId: string) => void;
@@ -58,9 +62,13 @@ export const EmailOutreachView: React.FC<EmailOutreachViewProps> = ({
   sendingDraftId,
   isSendingQueue,
   queueCountdownSec,
+  generatingAiDraftId = null,
+  isGeneratingAiBatch = false,
   onLoadGmailDraft,
   onUpdateSettings,
   onGenerateDrafts,
+  onGenerateAiDrafts,
+  onGenerateAiDraftSingle,
   onUpdateDraft,
   onApproveDraft,
   onSkipDraft,
@@ -70,7 +78,6 @@ export const EmailOutreachView: React.FC<EmailOutreachViewProps> = ({
   onStopPacedQueue,
   onRequireSignIn,
 }) => {
-  const [templateLang, setTemplateLang] = useState<'en' | 'es'>('en');
   const [editingDraftId, setEditingDraftId] = useState<string | null>(null);
   const [showTemplates, setShowTemplates] = useState(false);
 
@@ -84,20 +91,6 @@ export const EmailOutreachView: React.FC<EmailOutreachViewProps> = ({
       d.approvalStatus === 'Failed' ||
       d.approvalStatus === 'Skipped'
   );
-
-  const handleToggleDraftLanguage = (draft: OutreachDraft, nextLang: SiteLanguage) => {
-    const site = sites.find((s) => s.id === draft.siteId);
-    if (!site) return;
-    const rawSubj =
-      nextLang === 'es' ? settings.spanishSubject : settings.englishSubject;
-    const rawBody =
-      nextLang === 'es' ? settings.spanishBody : settings.englishBody;
-    onUpdateDraft(draft.id, {
-      language: nextLang,
-      subject: personalizeTemplate(rawSubj, site, settings, connectedEmail || ''),
-      body: personalizeTemplate(rawBody, site, settings, connectedEmail || ''),
-    });
-  };
 
   return (
     <div className="space-y-6">
@@ -144,12 +137,27 @@ export const EmailOutreachView: React.FC<EmailOutreachViewProps> = ({
               onClick={() => setShowTemplates((v) => !v)}
               className="rounded-md border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
             >
-              {showTemplates ? 'Hide Templates' : 'Edit EN / ES Templates'}
+              {showTemplates ? 'Hide Template' : 'Edit English Template'}
             </button>
+            {onGenerateAiDrafts && (
+              <button
+                type="button"
+                onClick={onGenerateAiDrafts}
+                disabled={sites.length === 0 || isGeneratingAiBatch}
+                className="inline-flex items-center gap-1.5 rounded-md border border-blue-200 bg-blue-50 px-3.5 py-2 text-xs font-medium text-blue-800 hover:bg-blue-100 disabled:opacity-50 whitespace-nowrap"
+              >
+                {isGeneratingAiBatch ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Sparkles className="h-3.5 w-3.5" />
+                )}
+                {isGeneratingAiBatch ? 'Generating AI Drafts...' : 'Prepare AI Drafts'}
+              </button>
+            )}
             <button
               type="button"
               onClick={onGenerateDrafts}
-              disabled={sites.length === 0}
+              disabled={sites.length === 0 || isGeneratingAiBatch}
               className="inline-flex items-center gap-1.5 rounded-md bg-blue-700 px-4 py-2 text-xs font-medium text-white hover:bg-blue-800 disabled:opacity-50 whitespace-nowrap"
             >
               <Mail className="h-3.5 w-3.5" />
@@ -198,53 +206,26 @@ export const EmailOutreachView: React.FC<EmailOutreachViewProps> = ({
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-3">
             <div>
               <h3 className="text-sm font-semibold text-slate-900">
-                Outreach Templates (EN / ES)
+                Initial Outreach Email Template (English)
               </h3>
               <p className="text-xs text-slate-500">
-                Placeholders: {'{{domain}}'}, {'[Domain Name]'}, {'{{category}}'}, {'{{senderName}}'}, {'{{senderEmail}}'}
+                Placeholders: {'{{greetingName}}'}, {'{{websiteName}}'}, {'{{domain}}'}, {'{{category}}'}, {'{{senderName}}'}, {'{{senderEmail}}'}
               </p>
             </div>
             <div className="flex items-center gap-2">
               <button
                 type="button"
                 onClick={() =>
-                  onUpdateSettings(
-                    templateLang === 'en'
-                      ? {
-                          englishSubject: DEFAULT_SETTINGS.englishSubject,
-                          englishBody: DEFAULT_SETTINGS.englishBody,
-                        }
-                      : {
-                          spanishSubject: DEFAULT_SETTINGS.spanishSubject,
-                          spanishBody: DEFAULT_SETTINGS.spanishBody,
-                        }
-                  )
+                  onUpdateSettings({
+                    englishSubject: DEFAULT_SETTINGS.englishSubject,
+                    englishBody: DEFAULT_SETTINGS.englishBody,
+                  })
                 }
                 className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
               >
                 <RotateCcw className="h-3 w-3" />
                 Reset Default
               </button>
-              <div className="flex gap-1 rounded-md bg-slate-100 p-1">
-                <button
-                  type="button"
-                  onClick={() => setTemplateLang('en')}
-                  className={`rounded px-3 py-1 text-xs font-medium ${
-                    templateLang === 'en' ? 'bg-white text-slate-900' : 'text-slate-600'
-                  }`}
-                >
-                  English
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setTemplateLang('es')}
-                  className={`rounded px-3 py-1 text-xs font-medium ${
-                    templateLang === 'es' ? 'bg-white text-slate-900' : 'text-slate-600'
-                  }`}
-                >
-                  Español
-                </button>
-              </div>
             </div>
           </div>
 
@@ -253,16 +234,8 @@ export const EmailOutreachView: React.FC<EmailOutreachViewProps> = ({
               <label className="block text-xs font-medium text-slate-700">Subject</label>
               <input
                 type="text"
-                value={
-                  templateLang === 'en' ? settings.englishSubject : settings.spanishSubject
-                }
-                onChange={(e) =>
-                  onUpdateSettings(
-                    templateLang === 'en'
-                      ? { englishSubject: e.target.value }
-                      : { spanishSubject: e.target.value }
-                  )
-                }
+                value={settings.englishSubject}
+                onChange={(e) => onUpdateSettings({ englishSubject: e.target.value })}
                 className="mt-1 w-full rounded-md border border-slate-200 px-3 py-2 text-sm"
               />
             </div>
@@ -270,14 +243,8 @@ export const EmailOutreachView: React.FC<EmailOutreachViewProps> = ({
               <label className="block text-xs font-medium text-slate-700">Body</label>
               <textarea
                 rows={12}
-                value={templateLang === 'en' ? settings.englishBody : settings.spanishBody}
-                onChange={(e) =>
-                  onUpdateSettings(
-                    templateLang === 'en'
-                      ? { englishBody: e.target.value }
-                      : { spanishBody: e.target.value }
-                  )
-                }
+                value={settings.englishBody}
+                onChange={(e) => onUpdateSettings({ englishBody: e.target.value })}
                 className="mt-1 w-full rounded-md border border-slate-200 p-3 font-sans text-xs leading-relaxed"
               />
             </div>
@@ -410,31 +377,28 @@ export const EmailOutreachView: React.FC<EmailOutreachViewProps> = ({
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2">
-                    {!draft.isNegotiation && (
-                      <div className="flex rounded-md border border-slate-200 bg-slate-50 p-0.5 text-xs">
-                        <button
-                          type="button"
-                          onClick={() => handleToggleDraftLanguage(draft, 'en')}
-                          className={`rounded px-2 py-1 font-medium ${
-                            draft.language === 'en'
-                              ? 'bg-white text-slate-900'
-                              : 'text-slate-600'
-                          }`}
-                        >
-                          EN
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleToggleDraftLanguage(draft, 'es')}
-                          className={`rounded px-2 py-1 font-medium ${
-                            draft.language === 'es'
-                              ? 'bg-white text-slate-900'
-                              : 'text-slate-600'
-                          }`}
-                        >
-                          ES
-                        </button>
-                      </div>
+
+                    {onGenerateAiDraftSingle && !draft.isNegotiation && !draft.isFollowUp && (
+                      <button
+                        type="button"
+                        disabled={
+                          isGeneratingAiBatch ||
+                          generatingAiDraftId === draft.id ||
+                          sendingDraftId === draft.id
+                        }
+                        onClick={() => onGenerateAiDraftSingle(draft)}
+                        title="Personalize subject and body with Gemini AI"
+                        className="inline-flex items-center gap-1 rounded-md border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-medium text-blue-800 hover:bg-blue-100 disabled:opacity-50 whitespace-nowrap"
+                      >
+                        {generatingAiDraftId === draft.id ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Sparkles className="h-3.5 w-3.5" />
+                        )}
+                        {generatingAiDraftId === draft.id
+                          ? 'Generating...'
+                          : 'Generate with Gemini'}
+                      </button>
                     )}
 
                     <button

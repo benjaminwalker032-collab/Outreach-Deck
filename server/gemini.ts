@@ -9,6 +9,30 @@ import {
   extractRootDomain,
   rankAndFilterEmails,
 } from '../src/shared/urlUtils.ts';
+import {
+  applyStage1Or2AcceptanceSafeguard,
+  classifyEmailReplyDeterministically as classifyEmailReplyFallback,
+  evaluateCounterofferForAutoAccept,
+  type NegotiationReplyDecision,
+} from '../src/shared/replyClassifier.ts';
+import { resolveWebsiteGreetingName } from '../src/shared/negotiationUtils.ts';
+
+import type {
+  FitScore,
+  GeminiModelId,
+} from '../src/shared/types.ts';
+
+export const SUPPORTED_GEMINI_MODELS = [
+  'gemini-4-hydrogen',
+  'gemini-3.1-flash-lite',
+] as const satisfies readonly GeminiModelId[];
+
+export const DEFAULT_GEMINI_MODEL: GeminiModelId = 'gemini-4-hydrogen';
+
+export function normalizeGeminiModel(model?: unknown): GeminiModelId {
+  if (model === 'gemini-3.1-flash-lite') return 'gemini-3.1-flash-lite';
+  return 'gemini-4-hydrogen';
+}
 
 export class GeminiRateLimitError extends Error {
   status = 429;
@@ -29,7 +53,75 @@ export class GeminiServiceBusyError extends Error {
   }
 }
 
+export class GeminiApiKeyError extends Error {
+  status: number;
+  code: string;
+  constructor(message: string, status: number = 400, code: string = 'API_KEY_INVALID') {
+    super(message);
+    this.name = 'GeminiApiKeyError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export class GeminiModelNotFoundError extends Error {
+  status = 404;
+  code = 'NOT_FOUND';
+  constructor(message: string) {
+    super(message);
+    this.name = 'GeminiModelNotFoundError';
+  }
+}
+
 const attemptQuotaCooldownUntil = new Map<string, number>();
+
+export function getConfiguredGeminiApiKey(): string | null {
+  const raw = process.env.GEMINI_API_KEY;
+  if (!raw) return null;
+  const cleaned = raw.trim().replace(/^['"]+|['"]+$/g, '').trim();
+  if (!cleaned || cleaned === 'MY_GEMINI_API_KEY') {
+    return null;
+  }
+  return cleaned;
+}
+
+function isPermissionDeniedError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  const lower = msg.toLowerCase();
+  const status = (err as { status?: number; code?: number })?.status ??
+    (err as { status?: number; code?: number })?.code;
+  return (
+    status === 403 ||
+    lower.includes('permission_denied') ||
+    lower.includes('permission denied') ||
+    lower.includes('caller does not have permission')
+  );
+}
+
+function isInvalidApiKeyError(err: unknown): boolean {
+  if (isPermissionDeniedError(err)) return true;
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  const lower = msg.toLowerCase();
+  return (
+    lower.includes('api_key_invalid') ||
+    lower.includes('api key not valid') ||
+    lower.includes('api key expired') ||
+    lower.includes('unauthenticated') ||
+    lower.includes('invalid api key')
+  );
+}
+
+function isModelNotFoundError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  const lower = msg.toLowerCase();
+  const status = (err as { status?: number; code?: number })?.status ??
+    (err as { status?: number; code?: number })?.code;
+  return (
+    status === 404 ||
+    lower.includes('not_found') ||
+    (lower.includes('model') && lower.includes('not found'))
+  );
+}
 
 function isQuotaOrRateLimitError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err ?? '');
@@ -64,8 +156,42 @@ function isTransientServerError(err: unknown): boolean {
     lower.includes('overloaded') ||
     lower.includes('try again later') ||
     lower.includes('aborted') ||
-    lower.includes('timed out')
+    lower.includes('timed out') ||
+    lower.includes("unexpected token '<'") ||
+    lower.includes('<!doctype') ||
+    lower.includes('<html')
   );
+}
+
+function safeParseGeminiJson<T>(rawText: string, contextLabel: string): T {
+  let cleaned = (rawText || '').trim();
+  if (!cleaned) {
+    throw new Error(`Gemini returned an empty response for ${contextLabel}.`);
+  }
+  const lower = cleaned.toLowerCase();
+  if (lower.startsWith('<!doctype') || lower.startsWith('<html')) {
+    throw new GeminiServiceBusyError(
+      'Gemini upstream gateway returned an HTML page instead of JSON. Please retry in a few seconds.'
+    );
+  }
+  const fenceMatch = cleaned.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+  if (fenceMatch?.[1]) {
+    cleaned = fenceMatch[1].trim();
+  }
+  try {
+    return JSON.parse(cleaned) as T;
+  } catch {
+    const firstBrace = cleaned.indexOf('{');
+    const lastBrace = cleaned.lastIndexOf('}');
+    if (firstBrace !== -1 && lastBrace > firstBrace) {
+      try {
+        return JSON.parse(cleaned.slice(firstBrace, lastBrace + 1)) as T;
+      } catch {
+        // Fall through to descriptive error
+      }
+    }
+    throw new Error(`Gemini returned invalid JSON for ${contextLabel}. Please retry.`);
+  }
 }
 
 function extractRetryDelayMs(err: unknown): number | null {
@@ -84,14 +210,23 @@ function formatFriendlyGeminiError(
   err: unknown,
   context?: { fetchError?: string; noFetchedPages?: boolean }
 ): string {
+  if (isPermissionDeniedError(err)) {
+    return 'Gemini API permission denied (403). Please verify that GEMINI_API_KEY in Settings > Secrets has Generative Language API access enabled.';
+  }
+  if (isInvalidApiKeyError(err)) {
+    return 'Gemini API key is not valid. Please check or select a valid GEMINI_API_KEY in Settings > Secrets and retry.';
+  }
+  if (isModelNotFoundError(err)) {
+    return 'Selected Gemini model is unavailable or unsupported (404). Switch to gemini-4-hydrogen in Settings and retry.';
+  }
   if (isQuotaOrRateLimitError(err)) {
     if (context?.noFetchedPages) {
       return `Website blocked direct inspection (${context.fetchError || 'HTTP blocked'}) and Gemini Search Grounding quota is reached (429). Click Again Research later or check billing in Settings > Secrets.`;
     }
-    return 'Gemini API quota or rate limit reached (429). Wait a moment and click Again Research, or check your plan/billing in Settings > Secrets.';
+    return 'Gemini API quota or rate limit reached (429). Wait a moment and retry, or check your plan/billing in Settings > Secrets.';
   }
   if (isTransientServerError(err)) {
-    return 'Gemini model is temporarily busy due to high demand (503). Please click Again Research in a few seconds.';
+    return 'Gemini model is temporarily busy due to high demand (503). Please retry in a few seconds.';
   }
   const raw = err instanceof Error ? err.message : String(err ?? 'Gemini request failed');
   try {
@@ -105,13 +240,36 @@ function formatFriendlyGeminiError(
   return raw;
 }
 
+function throwMappedGeminiError(err: unknown): never {
+  if (err instanceof GeminiApiKeyError) throw err;
+  if (err instanceof GeminiRateLimitError) throw err;
+  if (err instanceof GeminiServiceBusyError) throw err;
+  if (err instanceof GeminiModelNotFoundError) throw err;
+  if (isPermissionDeniedError(err)) {
+    throw new GeminiApiKeyError(formatFriendlyGeminiError(err), 403, 'PERMISSION_DENIED');
+  }
+  if (isInvalidApiKeyError(err)) {
+    throw new GeminiApiKeyError(formatFriendlyGeminiError(err), 400, 'API_KEY_INVALID');
+  }
+  if (isModelNotFoundError(err)) {
+    throw new GeminiModelNotFoundError(formatFriendlyGeminiError(err));
+  }
+  if (isQuotaOrRateLimitError(err)) {
+    throw new GeminiRateLimitError(formatFriendlyGeminiError(err));
+  }
+  if (isTransientServerError(err)) {
+    throw new GeminiServiceBusyError(formatFriendlyGeminiError(err));
+  }
+  throw new Error(formatFriendlyGeminiError(err));
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function getAiClient(): GoogleGenAI | null {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+  const apiKey = getConfiguredGeminiApiKey();
+  if (!apiKey) {
     return null;
   }
   return new GoogleGenAI({
@@ -122,6 +280,50 @@ function getAiClient(): GoogleGenAI | null {
       },
     },
   });
+}
+
+export async function testGeminiConnection(modelInput?: unknown): Promise<{
+  connected: true;
+  model: GeminiModelId;
+  message: string;
+}> {
+  const model = normalizeGeminiModel(modelInput);
+  const ai = getAiClient();
+  if (!ai) {
+    throw new GeminiApiKeyError(
+      'GEMINI_API_KEY is not configured on the server. Please set a valid key in Settings > Secrets.',
+      400,
+      'API_KEY_INVALID'
+    );
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15_000);
+  try {
+    const response = await ai.models.generateContent({
+      model,
+      contents: 'Reply with exactly: OK',
+      config: {
+        abortSignal: controller.signal,
+        ...(model === 'gemini-4-hydrogen'
+          ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+          : {}),
+      },
+    });
+    const text = (response.text ?? '').trim();
+    if (!text) {
+      throw new Error('Gemini API returned an empty verification response.');
+    }
+    return {
+      connected: true,
+      model,
+      message: `Verified live Gemini connection using ${model}.`,
+    };
+  } catch (err) {
+    throwMappedGeminiError(err);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export type CategoryDetectionSource =
@@ -141,6 +343,7 @@ export interface SiteResearchInput {
   discoveredEmails?: string[];
   existingCategories?: string[];
   fetchError?: string;
+  model?: GeminiModelId;
   fetchedPages: Array<{
     url: string;
     path: string;
@@ -156,11 +359,14 @@ export interface GroundingSourceItem {
 
 export interface SiteResearchResult {
   domainName: string;
+  siteName: string;
   country: string;
   category: string;
   categories: string[];
   contactEmail: string;
   secondaryEmails: string[];
+  fitScore: FitScore;
+  qualityAnalysis: string;
   aiOverview: string;
   categorySource: CategoryDetectionSource;
   searchQueries: string[];
@@ -170,13 +376,17 @@ export interface SiteResearchResult {
 
 function parseGroundedResearchMarkdown(
   rawText: string,
-  expectedDomain: string
+  expectedDomain: string,
+  fallbackTitle?: string
 ): {
   domainName: string;
+  siteName: string;
   country: string;
   category: string;
   categories: string[];
   emails: string[];
+  fitScore: FitScore;
+  qualityAnalysis: string;
   aiOverview: string;
   evidence: string;
 } {
@@ -253,6 +463,36 @@ function parseGroundedResearchMarkdown(
     ? aiOverviewLine.replace(/^ai\s*overview\s*:\s*/i, '').trim()
     : '';
 
+  const siteNameLine = lines.find((l) => /^website\s*name\s*:/i.test(l));
+  const rawSiteName = siteNameLine
+    ? siteNameLine.replace(/^website\s*name\s*:\s*/i, '').trim()
+    : '';
+  const cleanedTitleBrand = (fallbackTitle || '')
+    .split(/\s[|\-—·:]\s/)[0]
+    ?.trim()
+    .slice(0, 60);
+  const candidateSiteName =
+    rawSiteName && !/^unknown$/i.test(rawSiteName)
+      ? rawSiteName.slice(0, 80)
+      : cleanedTitleBrand || '';
+  const resolvedBrand = resolveWebsiteGreetingName(candidateSiteName, domainName);
+  const siteName = resolvedBrand !== 'there' ? resolvedBrand : '';
+
+  const qualityLine = lines.find((l) => /^relevance\s*(?:&|and)?\s*quality\s*:/i.test(l));
+  const rawQuality = qualityLine
+    ? qualityLine.replace(/^relevance\s*(?:&|and)?\s*quality\s*:\s*/i, '').trim()
+    : '';
+
+  let fitScore: FitScore = 'Unscored';
+  if (/high[-\s]?fit/i.test(rawQuality)) fitScore = 'High-Fit';
+  else if (/medium[-\s]?fit/i.test(rawQuality)) fitScore = 'Medium-Fit';
+  else if (/low[-\s]?fit/i.test(rawQuality)) fitScore = 'Low-Fit';
+  else if (categories.length > 0 && country !== 'Unknown') fitScore = 'Medium-Fit';
+
+  const qualityAnalysis = rawQuality
+    .replace(/^(?:high|medium|low)[-\s]?fit\s*[—:\-]?\s*/i, '')
+    .trim();
+
   const evidenceLine = lines.find((l) => /^evidence\s*:/i.test(l));
   const evidence = evidenceLine
     ? evidenceLine.replace(/^evidence\s*:\s*/i, '').trim()
@@ -260,10 +500,13 @@ function parseGroundedResearchMarkdown(
 
   return {
     domainName,
+    siteName,
     country,
     category,
     categories,
     emails,
+    fitScore,
+    qualityAnalysis,
     aiOverview,
     evidence,
   };
@@ -274,8 +517,8 @@ export async function researchSiteWithGeminiGrounding(
 ): Promise<SiteResearchResult> {
   const ai = getAiClient();
   if (!ai) {
-    throw new Error(
-      'GEMINI_API_KEY is not configured on the server. Add your key to use Gemini website research.'
+    throw new GeminiApiKeyError(
+      'GEMINI_API_KEY is not configured on the server. Please set a valid key in Settings > Secrets.'
     );
   }
 
@@ -318,7 +561,7 @@ export async function researchSiteWithGeminiGrounding(
   const allowedCategoriesText = CANONICAL_RESEARCH_CATEGORIES.join(', ');
 
   const systemInstruction = `You are a precise website research specialist using Google Search Grounding (Google AI Overview synthesis) and website content inspection.
-For every website provided, research and extract ONLY these four fields plus a concise Google AI Overview synthesis:
+For every website provided, research and extract ONLY these fields plus a concise Google AI Overview synthesis, official Website Name, and Relevance & Quality assessment:
 
 1. Domain Name
 - Identify the official website root domain (e.g., example.com).
@@ -349,15 +592,22 @@ For every website provided, research and extract ONLY these four fields plus a c
 - STRICT RULE: ONLY include email addresses explicitly present in the inspected website content, discovered HTML emails, or Google Search results. NEVER guess, assume, or fabricate an email (such as inventing contact@${input.domainName}).
 - If no verified email address is found, return "Not Found".
 
+5. Website Name & Relevance & Quality Analysis
+- Identify the official Website Name in English (brand or publication name, e.g., "Outreach Desk", "Business Insider", NOT the raw domain like "outreachdesk.com"). If unavailable, return "Unknown".
+- Assess editorial relevance & quality for guest-post / link-insertion outreach as "High-Fit", "Medium-Fit", or "Low-Fit" with 1-2 factual English sentences covering editorial depth, topical relevance, and content quality.
+
 STRICT OUTPUT RULES:
+- WRITE ALL OUTPUT IN ENGLISH (Country Name, Categories, Website Name, Relevance & Quality, AI Overview, Evidence) even if the website itself is in another language.
 - Do NOT extract, include, or invent DA, PA, traffic, or any additional table columns.
-- Return ONLY the exact Markdown table below plus an AI Overview line and an Evidence line:
+- Return ONLY the exact Markdown table below plus the labeled summary lines:
 
 | Domain Name | Country Name | Categories | Contact Email |
 |---|---|---|---|
-| ${input.domainName} | <Country Name or Unknown> | <Primary Category, Secondary Category, ... or Unknown> | <Verified Email(s) or Not Found> |
-AI Overview: <1-2 concise factual sentences synthesizing what the website covers and its main topic categories>
-Evidence: <one short factual sentence citing Google Search / About / Contact / navigation / sections findings>`;
+| ${input.domainName} | <Country Name in English or Unknown> | <Primary Category, Secondary Category, ... in English or Unknown> | <Verified Email(s) or Not Found> |
+Website Name: <Official Website or Brand Name in English, or Unknown>
+Relevance & Quality: <High-Fit | Medium-Fit | Low-Fit> — <1-2 factual English sentences on editorial quality, active content, and outreach suitability>
+AI Overview: <1-2 concise factual English sentences synthesizing what the website covers and its main topic categories>
+Evidence: <one short factual English sentence citing Google Search / About / Contact / navigation / sections findings>`;
 
   const prompt = `Research this website using Google Search Grounding (to form a Google AI Overview of the site's niches, country, and contact email) and the inspected page details below.
 
@@ -375,19 +625,55 @@ Inspected Website Content:
 ${pagesBlock}`;
 
   type ResearchAttempt = {
-    model: string;
+    model: GeminiModelId;
     mode: CategoryDetectionSource;
     thinkingLevel?: ThinkingLevel;
   };
 
+  const preferredModel = normalizeGeminiModel(input.model);
+  const secondaryModel: GeminiModelId =
+    preferredModel === 'gemini-4-hydrogen'
+      ? 'gemini-3.1-flash-lite'
+      : 'gemini-4-hydrogen';
+
   const attempts: ResearchAttempt[] = [
-    { model: 'gemini-4-hydrogen', mode: 'google-ai-overview', thinkingLevel: ThinkingLevel.LOW },
-    { model: 'gemini-3.1-flash-lite', mode: 'google-ai-overview' },
-    { model: 'gemini-4-hydrogen', mode: 'url-context', thinkingLevel: ThinkingLevel.LOW },
+    {
+      model: preferredModel,
+      mode: 'google-ai-overview',
+      ...(preferredModel === 'gemini-4-hydrogen'
+        ? { thinkingLevel: ThinkingLevel.LOW }
+        : {}),
+    },
+    {
+      model: secondaryModel,
+      mode: 'google-ai-overview',
+      ...(secondaryModel === 'gemini-4-hydrogen'
+        ? { thinkingLevel: ThinkingLevel.LOW }
+        : {}),
+    },
+    {
+      model: preferredModel,
+      mode: 'url-context',
+      ...(preferredModel === 'gemini-4-hydrogen'
+        ? { thinkingLevel: ThinkingLevel.LOW }
+        : {}),
+    },
   ];
   if (input.fetchedPages.length > 0) {
-    attempts.push({ model: 'gemini-4-hydrogen', mode: 'page-inspection', thinkingLevel: ThinkingLevel.LOW });
-    attempts.push({ model: 'gemini-3.1-flash-lite', mode: 'page-inspection' });
+    attempts.push({
+      model: preferredModel,
+      mode: 'page-inspection',
+      ...(preferredModel === 'gemini-4-hydrogen'
+        ? { thinkingLevel: ThinkingLevel.LOW }
+        : {}),
+    });
+    attempts.push({
+      model: secondaryModel,
+      mode: 'page-inspection',
+      ...(secondaryModel === 'gemini-4-hydrogen'
+        ? { thinkingLevel: ThinkingLevel.LOW }
+        : {}),
+    });
   }
 
   let response: Awaited<ReturnType<GoogleGenAI['models']['generateContent']>> | null = null;
@@ -480,6 +766,10 @@ ${pagesBlock}`;
 
     if (response) break;
 
+    if (isInvalidApiKeyError(lastError)) {
+      break;
+    }
+
     if (!isQuotaOrRateLimitError(lastError) && !isTransientServerError(lastError)) {
       // If urlContext throws an unsupported/400 error for a specific URL, continue to page-inspection
       if (attempt.mode === 'url-context') {
@@ -491,6 +781,9 @@ ${pagesBlock}`;
   }
 
   if (!response) {
+    if (isInvalidApiKeyError(lastError)) {
+      throw new GeminiApiKeyError(formatFriendlyGeminiError(lastError));
+    }
     if (isQuotaOrRateLimitError(lastError)) {
       if (input.fetchedPages.length === 0) {
         throw new GeminiRateLimitError(
@@ -514,7 +807,11 @@ ${pagesBlock}`;
     throw new Error(`Gemini returned an empty response while researching ${input.domainName}.`);
   }
 
-  const parsed = parseGroundedResearchMarkdown(rawText, input.domainName);
+  const parsed = parseGroundedResearchMarkdown(
+    rawText,
+    input.domainName,
+    input.fetchedPages[0]?.title
+  );
 
   const groundingMetadata = response.candidates?.[0]?.groundingMetadata;
   const chunks = groundingMetadata?.groundingChunks ?? [];
@@ -576,11 +873,14 @@ ${pagesBlock}`;
 
   return {
     domainName: parsed.domainName,
+    siteName: parsed.siteName,
     country: parsed.country,
     category: parsed.category,
     categories: parsed.categories,
     contactEmail: rankedEmails.primaryEmail,
     secondaryEmails: rankedEmails.secondaryEmails,
+    fitScore: parsed.fitScore,
+    qualityAnalysis: parsed.qualityAnalysis,
     aiOverview,
     categorySource: usedCategorySource,
     searchQueries,
@@ -594,6 +894,7 @@ export interface ReplyClassificationInput {
   fromEmail: string;
   subject: string;
   bodyText: string;
+  model?: GeminiModelId;
   negotiationContext?: {
     stage: 1 | 2 | 3;
     quotedPrice: string;
@@ -601,13 +902,7 @@ export interface ReplyClassificationInput {
   };
 }
 
-export type NegotiationReplyDecision =
-  | 'Accepted'
-  | 'Counteroffer'
-  | 'Too Low / Better Offer Requested'
-  | 'Rejected Offer'
-  | 'Hard Declined'
-  | 'Other';
+export type { NegotiationReplyDecision };
 
 export interface ReplyClassificationResult {
   classification:
@@ -619,222 +914,38 @@ export interface ReplyClassificationResult {
   extractedPrice: string;
   extractedTerms: string;
   negotiationDecision?: NegotiationReplyDecision;
-}
-
-function extractPriceToken(text: string): string {
-  if (!text) return '';
-  const patterns = [
-    /(?:[$€£¥₹]\s*\d[\d.,]*)/,
-    /(?:\d[\d.,]*\s*(?:[$€£¥₹]|USD|EUR|GBP|CAD|AUD|CHF|PKR|INR)\b)/i,
-    /(?:\b(?:USD|EUR|GBP|CAD|AUD|CHF|PKR|INR)\s*\d[\d.,]*)/i,
-  ];
-  for (const pat of patterns) {
-    const m = text.match(pat);
-    if (m) return m[0].replace(/\s+/g, ' ').trim();
-  }
-  return '';
-}
-
-function parseSimplePriceNumber(raw: string): number | null {
-  const m = (raw || '').match(/\d[\d.,]*/);
-  if (!m) return null;
-  let numStr = m[0];
-  if (numStr.includes(',') && !numStr.includes('.')) {
-    numStr = /^\d{1,3}(?:,\d{3})+$/.test(numStr)
-      ? numStr.replace(/,/g, '')
-      : numStr.replace(',', '.');
-  } else {
-    numStr = numStr.replace(/,/g, '');
-  }
-  const n = Number(numStr);
-  return Number.isFinite(n) ? n : null;
-}
-
-function detectNegotiationDecisionDeterministically(
-  combined: string,
-  classification: ReplyClassificationResult['classification'],
-  extractedPrice: string,
-  offerSent?: string,
-  stage?: 1 | 2 | 3
-): NegotiationReplyDecision {
-  if (classification === 'Bounced' || classification === 'Out-of-Office') {
-    return 'Other';
-  }
-  const lower = combined.toLowerCase();
-
-  if (
-    /\b(unsubscribe|opt out|stop emailing|remove my email|do not accept guest posts|don't accept guest posts|never accept|no aceptamos artículos)\b/i.test(
-      lower
-    )
-  ) {
-    return 'Hard Declined';
-  }
-
-  const counterNum = parseSimplePriceNumber(extractedPrice);
-  const offerNum = parseSimplePriceNumber(offerSent || '');
-  if (stage === 3 && counterNum !== null) {
-    return 'Counteroffer';
-  }
-  if (counterNum !== null && offerNum !== null && counterNum > offerNum) {
-    return 'Counteroffer';
-  }
-
-  const negatedAccept =
-    /\b(cannot accept|can't accept|unable to accept|won't accept|do not accept|not able to accept|no podemos aceptar)\b/i.test(
-      lower
-    );
-
-  if (
-    !negatedAccept &&
-    /\b(we accept|accept your offer|i accept|deal|agreed|sounds good|works for us|works for me|let's proceed|send the article|send over the content|yes.*(?:ok|fine|works|deal)|aceptamos|de acuerdo|trato hecho)\b/i.test(
-      lower
-    )
-  ) {
-    return 'Accepted';
-  }
-
-  if (
-    /\b(too low|way too low|much too low|best offer|best possible|better offer|better rate|higher rate|increase|can you do|negotiate|meet in the middle|closer to|minimum is|lowest i can|lowest we can|demasiado bajo|mejor oferta|subir)\b/i.test(
-      lower
-    )
-  ) {
-    return 'Too Low / Better Offer Requested';
-  }
-
-  if (
-    negatedAccept ||
-    classification === 'Declined' ||
-    /\b(reject|not interested in|cannot do that|can't do that|no thanks|not possible at|rechazamos)\b/i.test(
-      lower
-    )
-  ) {
-    return 'Rejected Offer';
-  }
-
-  if (counterNum !== null) {
-    return 'Counteroffer';
-  }
-
-  return 'Other';
-}
-
-function classifyEmailReplyDeterministically(
-  input: ReplyClassificationInput
-): ReplyClassificationResult {
-  const combined = `${input.subject}\n${input.bodyText}`.trim();
-  const lower = combined.toLowerCase();
-
-  if (
-    input.fromEmail.toLowerCase().includes('mailer-daemon') ||
-    input.fromEmail.toLowerCase().includes('postmaster') ||
-    /\b(delivery status notification|undeliverable|address not found|550\s+5\.|message not delivered|recipient address rejected|user unknown)\b/i.test(
-      lower
-    )
-  ) {
-    return {
-      classification: 'Bounced',
-      extractedPrice: '',
-      extractedTerms: '',
-      negotiationDecision: 'Other',
-    };
-  }
-
-  if (
-    /\b(out of office|automatic reply|auto-?reply|away from the office|on vacation|fuera de la oficina|respuesta automática|fuori ufficio)\b/i.test(
-      lower
-    )
-  ) {
-    return {
-      classification: 'Out-of-Office',
-      extractedPrice: '',
-      extractedTerms: '',
-      negotiationDecision: 'Other',
-    };
-  }
-
-  const price = extractPriceToken(combined);
-  if (
-    !price &&
-    /\b(not interested|no thanks|no thank you|do not accept guest posts|don't accept guest posts|stop emailing|unsubscribe|opt out|no aceptamos|no nos interesa|non accettiamo)\b/i.test(
-      lower
-    )
-  ) {
-    return {
-      classification: 'Declined',
-      extractedPrice: '',
-      extractedTerms: '',
-      negotiationDecision: input.negotiationContext
-        ? detectNegotiationDecisionDeterministically(
-            combined,
-            'Declined',
-            '',
-            input.negotiationContext.offerSent,
-            input.negotiationContext.stage
-          )
-        : undefined,
-    };
-  }
-
-  if (price) {
-    const terms: string[] = [];
-    if (/do-?follow|dofollow/i.test(lower)) terms.push('Do-follow');
-    if (/no-?follow|nofollow/i.test(lower)) terms.push('Nofollow');
-    if (/paypal/i.test(lower)) terms.push('PayPal');
-    if (/payoneer/i.test(lower)) terms.push('Payoneer');
-    if (/wise/i.test(lower)) terms.push('Wise');
-    if (/sponsored/i.test(lower)) terms.push('Sponsored tag');
-    return {
-      classification: 'Price Quoted',
-      extractedPrice: price,
-      extractedTerms: terms.join(', '),
-      negotiationDecision: input.negotiationContext
-        ? detectNegotiationDecisionDeterministically(
-            combined,
-            'Price Quoted',
-            price,
-            input.negotiationContext.offerSent,
-            input.negotiationContext.stage
-          )
-        : undefined,
-    };
-  }
-
-  return {
-    classification: 'Interested',
-    extractedPrice: '',
-    extractedTerms: '',
-    negotiationDecision: input.negotiationContext
-      ? detectNegotiationDecisionDeterministically(
-          combined,
-          'Interested',
-          '',
-          input.negotiationContext.offerSent,
-          input.negotiationContext.stage
-        )
-      : undefined,
-  };
+  detectedLanguage?: string;
+  translatedSubjectEn?: string;
+  translatedBodyEn?: string;
+  replyAnalysisSummary?: string;
+  counterofferAutoAcceptEligible?: boolean;
+  counterofferHoldReason?: string;
 }
 
 export async function classifyEmailReplyWithGemini(
   input: ReplyClassificationInput
 ): Promise<ReplyClassificationResult> {
-  const fallback = classifyEmailReplyDeterministically(input);
+  const fallback: ReplyClassificationResult = classifyEmailReplyFallback(input);
   const ai = getAiClient();
   if (!ai) {
-    return fallback;
+    throw new GeminiApiKeyError(
+      'GEMINI_API_KEY is not configured on the server. Please set a valid key in Settings > Secrets.'
+    );
   }
+
+  const selectedModel = normalizeGeminiModel(input.model);
 
   const negInstructions = input.negotiationContext
     ? input.negotiationContext.stage === 3
       ? `\n4. negotiationDecision (Stage 3: we asked the publisher for their best discounted rate; original quote=${input.negotiationContext.quotedPrice}, previous Stage 2 offer=${input.negotiationContext.offerSent}):
-   - "Counteroffer": Publisher states ANY discounted rate or price (copy it to extractedPrice). Do NOT mark "Accepted" if they state a new/discounted rate that still needs our approval.
+   - "Counteroffer": Publisher states a rate or counteroffer price for publishing the article/guest post (copy it to extractedPrice).
    - "Accepted": ONLY if they explicitly agree to our prior Stage 2 offer (${input.negotiationContext.offerSent}) without requesting a different price.
    - "Too Low / Better Offer Requested": Publisher refuses to discount or asks for higher budget without quoting a workable discounted rate.
    - "Rejected Offer": Publisher declines negotiating further at discounted rates.
    - "Hard Declined": Publisher opts out completely or says they do not accept guest posts at all.
    - "Other": Out-of-Office, Bounced, or unclear.`
       : `\n4. negotiationDecision (we sent Stage ${input.negotiationContext.stage} offer of ${input.negotiationContext.offerSent} against original quote ${input.negotiationContext.quotedPrice}):
-   - "Accepted": Publisher clearly accepts our offered price (${input.negotiationContext.offerSent}). Do NOT mark "Accepted" if they ask for a higher price.
+   - "Accepted": Publisher clearly agrees to our offered price (${input.negotiationContext.offerSent}), even if they repeat the accepted amount (e.g., "Yes, ${input.negotiationContext.offerSent} works", "Ok ${input.negotiationContext.offerSent}", "Deal, send the article") or quote a rate <= ${input.negotiationContext.offerSent}. Do NOT mark "Accepted" if they ask for a higher price than ${input.negotiationContext.offerSent}.
    - "Counteroffer": Publisher proposes a specific counteroffer amount higher than ${input.negotiationContext.offerSent}.
    - "Too Low / Better Offer Requested": Publisher says the offer is too low, asks for our best possible offer, or asks to negotiate a better price.
    - "Rejected Offer": Publisher rejects the offered rate without opting out of guest posts altogether.
@@ -842,20 +953,32 @@ export async function classifyEmailReplyWithGemini(
    - "Other": Out-of-Office, Bounced, or unclear.`
     : '';
 
-  const systemInstruction = `You classify publisher email replies to guest-post outreach in English or Spanish.
-CRITICAL RULES:
+  const systemInstruction = `You analyze, translate, and classify publisher email replies to guest-post outreach in any language (including English, Spanish, French, German, Italian, Portuguese, etc.).
+TRANSLATION-FIRST RULE:
+- First detect the email language (detectedLanguage, in English e.g. "English", "Spanish", "French", "German").
+- If the email is NOT in English, translate BOTH the subject (translatedSubjectEn) and full body (translatedBodyEn) accurately into natural English, preserving every price, currency, and publishing condition verbatim. Perform all classification, price extraction, negotiation decision, and counteroffer evaluation using the English translation! If the email is already in English, return "" for translatedSubjectEn and translatedBodyEn.
+
+CLASSIFICATION & EXTRACTION RULES:
 1. Classification must be one of: "Interested", "Declined", "Price Quoted", "Out-of-Office", "Bounced".
    - Use "Bounced" for delivery failure / mailer-daemon / address not found / 550 notices.
    - Use "Out-of-Office" for auto-responders / vacation replies.
-   - Use "Price Quoted" if the publisher mentions a specific fee, rate, counteroffer, or price list (e.g. 80 EUR, $120, 150€).
+   - Use "Price Quoted" if the publisher mentions a specific fee, rate, counteroffer, or price (e.g. 80 EUR, $120, 150€).
    - Use "Interested" if they invite a proposal, accept an offer, or ask to negotiate without quoting a specific number.
    - Use "Declined" if they reject the offer, say no, or ask not to be contacted.
-2. extractedPrice: ONLY copy the exact price/currency explicitly written in the reply (e.g., "€80", "$150", "100 EUR"). If no price is mentioned, return "".
-3. extractedTerms: ONLY summarize explicit publishing terms mentioned in the reply (e.g., "Do-follow, 1 link, tagged sponsored, PayPal"). If none mentioned, return "".${negInstructions}`;
+2. extractedPrice: ONLY copy the exact single price/currency explicitly written in the reply (e.g., "€80", "$150", "100 EUR"). If no price is mentioned, return "".
+3. extractedTerms: ONLY summarize explicit publishing terms in English (e.g., "Do-follow, 1 link, tagged sponsored, PayPal, upfront payment"). If none mentioned, return "".${negInstructions}
+5. counterofferAutoAcceptEligible (boolean) & counterofferHoldReason (string):
+   - Set counterofferAutoAcceptEligible = true ONLY when the publisher states a clear, unambiguous single counteroffer price specifically for publishing a guest post / article AND imposes NO non-standard conditions requiring manual approval.
+   - Set counterofferAutoAcceptEligible = false (and explain briefly in counterofferHoldReason) if ANY apply:
+     a) Unrelated pricing (e.g., banner ad, sidebar link, homepage link, social post, newsletter, multi-post package, or non-guest-post price).
+     b) Unclear offer (e.g., price range like "$45-$60", approximate wording like "around/starting at", multiple conflicting prices, or depends on client/topic).
+     c) Conditions requiring additional approval (e.g., nofollow link, rel=sponsored / tagged as sponsored, noindex, upfront/prepayment before live link, retention under 12 months, crypto/wire-only/no PayPal/Payoneer, or extra fees).
+     d) Reply does not contain a clear guest-post counteroffer price.
+6. replyAnalysisSummary: Write 1 concise factual sentence in English summarizing the webmaster's stance, quoted rate/terms, and recommended next step.`;
 
   try {
     const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
+      model: selectedModel,
       contents: `Domain: ${input.domainName}\nFrom: ${input.fromEmail}\nSubject: ${input.subject}${
         input.negotiationContext
           ? `\nNegotiation Context: Stage ${input.negotiationContext.stage}, Original Quote=${input.negotiationContext.quotedPrice}, Our Offer=${input.negotiationContext.offerSent}`
@@ -863,11 +986,25 @@ CRITICAL RULES:
       }\n\nEmail Body:\n${input.bodyText.slice(0, 6000)}`,
       config: {
         systemInstruction,
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        ...(selectedModel === 'gemini-4-hydrogen'
+          ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+          : {}),
         responseMimeType: 'application/json',
         responseSchema: {
           type: Type.OBJECT,
           properties: {
+            detectedLanguage: {
+              type: Type.STRING,
+              description: 'Primary language of the reply in English (e.g. English, Spanish).',
+            },
+            translatedSubjectEn: {
+              type: Type.STRING,
+              description: 'English translation of subject if non-English, else empty string.',
+            },
+            translatedBodyEn: {
+              type: Type.STRING,
+              description: 'Full English translation of body if non-English, else empty string.',
+            },
             classification: {
               type: Type.STRING,
               description: 'Interested | Declined | Price Quoted | Out-of-Office | Bounced',
@@ -878,20 +1015,55 @@ CRITICAL RULES:
             },
             extractedTerms: {
               type: Type.STRING,
-              description: 'Explicitly stated publishing/payment terms or empty string.',
+              description: 'Explicitly stated publishing/payment terms in English or empty string.',
             },
             negotiationDecision: {
               type: Type.STRING,
               description:
                 'Accepted | Counteroffer | Too Low / Better Offer Requested | Rejected Offer | Hard Declined | Other',
             },
+            counterofferAutoAcceptEligible: {
+              type: Type.BOOLEAN,
+              description:
+                'True only for a clear, single guest-post/article counteroffer with no unrelated prices, ambiguity, or approval-required conditions.',
+            },
+            counterofferHoldReason: {
+              type: Type.STRING,
+              description: 'Reason counteroffer requires manual review if ineligible, else empty string.',
+            },
+            replyAnalysisSummary: {
+              type: Type.STRING,
+              description: 'One concise English sentence summarizing webmaster intent and next step.',
+            },
           },
-          required: ['classification', 'extractedPrice', 'extractedTerms'],
+          required: ['detectedLanguage', 'classification', 'extractedPrice', 'extractedTerms', 'replyAnalysisSummary'],
         },
       },
     });
 
-    const parsed = JSON.parse((response.text ?? '{}').trim()) as Partial<ReplyClassificationResult>;
+    const parsed = safeParseGeminiJson<Partial<ReplyClassificationResult>>(
+      response.text ?? '',
+      'reply classification'
+    );
+
+    const detectedLanguage = (parsed.detectedLanguage || '').trim();
+    const isEnglish = detectedLanguage.toLowerCase() === 'english';
+    const translatedSubjectEn = isEnglish
+      ? ''
+      : (parsed.translatedSubjectEn || '').trim();
+    const translatedBodyEn = isEnglish
+      ? ''
+      : (parsed.translatedBodyEn || '').trim();
+
+    const analysisSubject = translatedSubjectEn || input.subject;
+    const analysisBody = translatedBodyEn || input.bodyText;
+    const translatedFallback = classifyEmailReplyFallback({
+      fromEmail: input.fromEmail,
+      subject: analysisSubject,
+      bodyText: analysisBody,
+      negotiationContext: input.negotiationContext,
+    });
+
     const validClasses = [
       'Interested',
       'Declined',
@@ -903,13 +1075,23 @@ CRITICAL RULES:
       parsed.classification as (typeof validClasses)[number]
     )
       ? (parsed.classification as ReplyClassificationResult['classification'])
-      : fallback.classification;
+      : translatedFallback.classification || fallback.classification;
 
     let extractedPrice = (parsed.extractedPrice || '').trim();
-    if (!extractedPrice && fallback.extractedPrice && classification !== 'Bounced' && classification !== 'Declined') {
-      extractedPrice = fallback.extractedPrice;
+    if (
+      !extractedPrice &&
+      (translatedFallback.extractedPrice || fallback.extractedPrice) &&
+      classification !== 'Bounced' &&
+      classification !== 'Declined'
+    ) {
+      extractedPrice = translatedFallback.extractedPrice || fallback.extractedPrice;
       classification = 'Price Quoted';
     }
+
+    const extractedTerms =
+      (parsed.extractedTerms || '').trim() ||
+      translatedFallback.extractedTerms ||
+      fallback.extractedTerms;
 
     const validDecisions: NegotiationReplyDecision[] = [
       'Accepted',
@@ -923,30 +1105,242 @@ CRITICAL RULES:
       parsed.negotiationDecision as NegotiationReplyDecision
     )
       ? (parsed.negotiationDecision as NegotiationReplyDecision)
-      : fallback.negotiationDecision;
+      : translatedFallback.negotiationDecision ?? fallback.negotiationDecision;
 
-    // Safeguard: never mark Accepted if a higher counteroffer (or any Stage 3 rate) was explicitly stated
-    if (input.negotiationContext && extractedPrice) {
-      const counterNum = parseSimplePriceNumber(extractedPrice);
-      const offerNum = parseSimplePriceNumber(input.negotiationContext.offerSent);
-      if (
-        input.negotiationContext.stage === 3 &&
-        counterNum !== null &&
-        negotiationDecision !== 'Hard Declined'
-      ) {
-        negotiationDecision = 'Counteroffer';
-      } else if (counterNum !== null && offerNum !== null && counterNum > offerNum) {
-        negotiationDecision = 'Counteroffer';
-      }
+    if (input.negotiationContext) {
+      negotiationDecision = applyStage1Or2AcceptanceSafeguard({
+        stage: input.negotiationContext.stage,
+        negotiationDecision,
+        extractedPrice,
+        offerSent: input.negotiationContext.offerSent,
+        combinedText: `${analysisSubject}\n${analysisBody}`,
+        classification,
+      });
     }
+
+    const detCounterEval = evaluateCounterofferForAutoAccept({
+      subject: analysisSubject,
+      bodyText: analysisBody,
+      extractedPrice,
+      extractedTerms,
+      classification,
+      negotiationDecision,
+      knownOfferPrices: input.negotiationContext
+        ? [input.negotiationContext.quotedPrice, input.negotiationContext.offerSent]
+        : [],
+    });
+
+    const modelEligible =
+      parsed.counterofferAutoAcceptEligible === undefined
+        ? true
+        : Boolean(parsed.counterofferAutoAcceptEligible);
+    const counterofferAutoAcceptEligible =
+      Boolean(extractedPrice) &&
+      detCounterEval.isClearGuestPostCounteroffer &&
+      modelEligible;
+
+    const counterofferHoldReason = !counterofferAutoAcceptEligible
+      ? detCounterEval.holdReason ||
+        (parsed.counterofferHoldReason || '').trim() ||
+        'Manual review required before accepting offer.'
+      : '';
 
     return {
       classification,
       extractedPrice,
-      extractedTerms: (parsed.extractedTerms || '').trim() || fallback.extractedTerms,
+      extractedTerms,
       negotiationDecision,
+      detectedLanguage: detectedLanguage || undefined,
+      translatedSubjectEn: translatedSubjectEn || undefined,
+      translatedBodyEn: translatedBodyEn || undefined,
+      replyAnalysisSummary: (parsed.replyAnalysisSummary || '').trim() || undefined,
+      counterofferAutoAcceptEligible,
+      counterofferHoldReason: counterofferHoldReason || undefined,
     };
-  } catch {
-    return fallback;
+  } catch (err) {
+    throwMappedGeminiError(err);
+  }
+}
+
+export interface GenerateOutreachDraftInput {
+  domainName: string;
+  siteName?: string;
+  websiteUrl: string;
+  country?: string;
+  categories?: string[];
+  aiOverview?: string;
+  qualityAnalysis?: string;
+  language?: 'en' | 'es';
+  senderName: string;
+  senderCompany: string;
+  senderEmail?: string;
+  model?: GeminiModelId;
+}
+
+export async function generateOutreachDraftWithGemini(
+  input: GenerateOutreachDraftInput
+): Promise<{ subject: string; body: string; model: GeminiModelId }> {
+  const ai = getAiClient();
+  if (!ai) {
+    throw new GeminiApiKeyError(
+      'GEMINI_API_KEY is not configured on the server. Please set a valid key in Settings > Secrets.'
+    );
+  }
+
+  const selectedModel = normalizeGeminiModel(input.model);
+  const greetingTarget = resolveWebsiteGreetingName(input.siteName, input.domainName);
+  const hasRealWebsiteName = greetingTarget !== 'there';
+  const greetingInstruction = hasRealWebsiteName
+    ? `Start the email greeting using the website's actual brand name: "Hi ${greetingTarget}," (DO NOT greet with the raw domain name "${input.domainName}").`
+    : `Official website name is unavailable — start the email with a natural generic greeting such as "Hi there," or "Hello Editorial Team," and NEVER write "Hi ${input.domainName},".`;
+
+  const nicheList =
+    input.categories && input.categories.length > 0
+      ? input.categories.join(', ')
+      : 'editorial publishing';
+
+  const systemInstruction = `You write concise, natural, high-converting B2B guest post & editorial collaboration outreach emails in English.
+Requirements:
+- ALWAYS write the entire subject and body in English.
+- ${greetingInstruction}
+- Reference their actual niche (${nicheList}) naturally without sounding robotic or over-flattering.
+- Ask for their current guest post / sponsored article publishing rates and editorial guidelines.
+- Include these 4 clear collaboration requirements cleanly formatted:
+  1. Do-follow backlinks
+  2. Google-indexed content
+  3. Articles stay live for at least 12 months
+  4. Payment via PayPal or Payoneer
+- Sign off with "${input.senderName}"${input.senderCompany ? ` (${input.senderCompany})` : ''}${input.senderEmail ? ` and ${input.senderEmail}` : ''}.
+- Include a brief one-line B2B opt-out instruction (reply "Opt out").
+- Keep the email concise (under 180 words) and return valid JSON with "subject" and "body".`;
+
+  const prompt = `Generate a personalized English outreach email for:
+Domain: ${input.domainName}
+Website Name: ${hasRealWebsiteName ? greetingTarget : 'Unavailable (use generic greeting)'}
+URL: ${input.websiteUrl}
+Country: ${input.country || 'Unknown'}
+Verified Categories: ${nicheList}
+Site Summary: ${input.aiOverview || 'Not available'}
+Quality Context: ${input.qualityAnalysis || 'Not available'}`;
+
+  try {
+    const response = await ai.models.generateContent({
+      model: selectedModel,
+      contents: prompt,
+      config: {
+        systemInstruction,
+        ...(selectedModel === 'gemini-4-hydrogen'
+          ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+          : {}),
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            subject: {
+              type: Type.STRING,
+              description: 'Concise outreach email subject line in English.',
+            },
+            body: {
+              type: Type.STRING,
+              description: 'Complete outreach email body in English.',
+            },
+          },
+          required: ['subject', 'body'],
+        },
+      },
+    });
+
+    const parsed = safeParseGeminiJson<{
+      subject?: string;
+      body?: string;
+    }>(response.text ?? '', 'outreach draft generation');
+    const subject = (parsed.subject || '').trim();
+    const body = (parsed.body || '').trim();
+    if (!subject || !body) {
+      throw new Error('Gemini returned an incomplete outreach draft.');
+    }
+    return { subject, body, model: selectedModel };
+  } catch (err) {
+    throwMappedGeminiError(err);
+  }
+}
+
+export async function translateReplyToEnglishWithGemini(input: {
+  subject: string;
+  bodyText: string;
+  domainName?: string;
+  model?: GeminiModelId;
+}): Promise<{
+  detectedLanguage: string;
+  translatedSubjectEn: string;
+  translatedBodyEn: string;
+  analysisSummaryEn: string;
+  model: GeminiModelId;
+}> {
+  const ai = getAiClient();
+  if (!ai) {
+    throw new GeminiApiKeyError(
+      'GEMINI_API_KEY is not configured on the server. Please set a valid key in Settings > Secrets.'
+    );
+  }
+
+  const selectedModel = normalizeGeminiModel(input.model);
+
+  try {
+    const response = await ai.models.generateContent({
+      model: selectedModel,
+      contents: `Website: ${input.domainName || 'Unknown'}\nSubject: ${input.subject}\n\nEmail Body:\n${input.bodyText.slice(0, 8000)}`,
+      config: {
+        systemInstruction: `Translate the incoming webmaster email reply accurately into natural English, preserving all prices, currencies, payment methods, link terms, and dates verbatim. Also detect the original language and write a 1-sentence English analysis summary of the webmaster's response.`,
+        ...(selectedModel === 'gemini-4-hydrogen'
+          ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+          : {}),
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            detectedLanguage: {
+              type: Type.STRING,
+              description: 'Detected source language name in English (e.g. Spanish, German, English).',
+            },
+            translatedSubjectEn: {
+              type: Type.STRING,
+              description: 'Subject translated to English.',
+            },
+            translatedBodyEn: {
+              type: Type.STRING,
+              description: 'Full email body translated cleanly into English.',
+            },
+            analysisSummaryEn: {
+              type: Type.STRING,
+              description: 'One concise English sentence summarizing intent, price, and conditions.',
+            },
+          },
+          required: ['detectedLanguage', 'translatedSubjectEn', 'translatedBodyEn', 'analysisSummaryEn'],
+        },
+      },
+    });
+
+    const parsed = safeParseGeminiJson<{
+      detectedLanguage?: string;
+      translatedSubjectEn?: string;
+      translatedBodyEn?: string;
+      analysisSummaryEn?: string;
+    }>(response.text ?? '', 'reply translation');
+
+    const translatedBodyEn = (parsed.translatedBodyEn || '').trim();
+    if (!translatedBodyEn) {
+      throw new Error('Gemini returned an empty translation.');
+    }
+
+    return {
+      detectedLanguage: (parsed.detectedLanguage || 'Unknown').trim(),
+      translatedSubjectEn: (parsed.translatedSubjectEn || input.subject).trim(),
+      translatedBodyEn,
+      analysisSummaryEn: (parsed.analysisSummaryEn || '').trim(),
+      model: selectedModel,
+    };
+  } catch (err) {
+    throwMappedGeminiError(err);
   }
 }

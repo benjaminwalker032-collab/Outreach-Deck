@@ -427,6 +427,12 @@ export const ResearchQueueView: React.FC<ResearchQueueViewProps> = ({
                             <ExternalLink className="h-3 w-3" />
                           </a>
                         </div>
+                        {site.siteName &&
+                          site.siteName.toLowerCase() !== site.domainName.toLowerCase() && (
+                            <p className="mt-0.5 text-[11px] text-slate-500">
+                              {site.siteName}
+                            </p>
+                          )}
                       </td>
                       <td className="px-4 py-3">
                         <span
@@ -483,13 +489,28 @@ export const ResearchQueueView: React.FC<ResearchQueueViewProps> = ({
                         </span>
                       </td>
                       <td className="max-w-md px-4 py-3 text-slate-600">
-                        {sourceBadge && (
+                        {(sourceBadge || (site.fitScore && site.fitScore !== 'Unscored')) && (
                           <div className="mb-1 flex flex-wrap items-center gap-1.5">
-                            <span
-                              className={`inline-block rounded border px-1.5 py-0.5 text-[10px] font-medium ${sourceBadge.cls}`}
-                            >
-                              {sourceBadge.label}
-                            </span>
+                            {sourceBadge && (
+                              <span
+                                className={`inline-block rounded border px-1.5 py-0.5 text-[10px] font-medium ${sourceBadge.cls}`}
+                              >
+                                {sourceBadge.label}
+                              </span>
+                            )}
+                            {site.fitScore && site.fitScore !== 'Unscored' && (
+                              <span
+                                className={`inline-block rounded border px-1.5 py-0.5 text-[10px] font-medium ${
+                                  site.fitScore === 'High-Fit'
+                                    ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                                    : site.fitScore === 'Medium-Fit'
+                                      ? 'border-amber-200 bg-amber-50 text-amber-800'
+                                      : 'border-rose-200 bg-rose-50 text-rose-800'
+                                }`}
+                              >
+                                {site.fitScore}
+                              </span>
+                            )}
                             {site.searchQueries && site.searchQueries.length > 0 && (
                               <span
                                 className="max-w-[180px] truncate text-[10px] text-slate-400"
@@ -506,6 +527,15 @@ export const ResearchQueueView: React.FC<ResearchQueueViewProps> = ({
                         >
                           {site.aiOverview || site.remarks || '—'}
                         </p>
+                        {site.qualityAnalysis && (
+                          <p
+                            className="mt-0.5 line-clamp-2 text-[11px] text-slate-600"
+                            title={site.qualityAnalysis}
+                          >
+                            <span className="font-medium text-slate-700">Quality:</span>{' '}
+                            {site.qualityAnalysis}
+                          </p>
+                        )}
                         {site.aiOverview && site.remarks && site.remarks !== site.aiOverview && (
                           <p
                             className="mt-0.5 truncate text-[11px] text-slate-400"

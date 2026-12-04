@@ -14,7 +14,7 @@ import {
 } from '../src/shared/researchCategories.ts';
 import { normalizeWebsiteUrl, rankAndFilterEmails } from '../src/shared/urlUtils.ts';
 import { formatPKTDateTime } from '../src/shared/timezone.ts';
-import type { ResearchStatus } from '../src/shared/types.ts';
+import type { FitScore, GeminiModelId, ResearchStatus } from '../src/shared/types.ts';
 
 function isPrivateOrReservedIp(ip: string): boolean {
   const clean = ip.replace(/^::ffff:/i, '');
@@ -527,11 +527,14 @@ function extractPageSignals(html: string, pageUrl: string, baseHostname: string)
 export interface ResearchedSitePayload {
   websiteUrl: string;
   domainName: string;
+  siteName: string;
   country: string;
   category: string;
   categories: string[];
   contactEmail: string;
   secondaryEmails: string;
+  fitScore: FitScore;
+  qualityAnalysis: string;
   researchStatus: ResearchStatus;
   remarks: string;
   researchedAtPKT: string;
@@ -544,12 +547,15 @@ export interface ResearchedSitePayload {
 export interface AiOverviewCategoriesPayload {
   websiteUrl: string;
   domainName: string;
+  siteName: string;
   country: string;
   category: string;
   categories: string[];
   newCategories: string[];
   contactEmail: string;
   secondaryEmails: string;
+  fitScore: FitScore;
+  qualityAnalysis: string;
   aiOverview: string;
   categorySource: CategoryDetectionSource;
   searchQueries: string[];
@@ -668,7 +674,8 @@ async function collectSiteInspectionSignals(
 }
 
 export async function researchPublisherSite(
-  rawUrl: string
+  rawUrl: string,
+  model?: GeminiModelId
 ): Promise<ResearchedSitePayload> {
   const normalized = normalizeWebsiteUrl(rawUrl);
   const nowPKT = formatPKTDateTime(new Date());
@@ -677,11 +684,14 @@ export async function researchPublisherSite(
     return {
       websiteUrl: rawUrl,
       domainName: rawUrl,
+      siteName: rawUrl,
       country: 'Unknown',
       category: 'Unknown',
       categories: [],
       contactEmail: 'Not Found',
       secondaryEmails: '',
+      fitScore: 'Unscored',
+      qualityAnalysis: '',
       researchStatus: 'Failed',
       remarks: `Invalid URL (${normalized.reason || 'Malformed'})`,
       researchedAtPKT: nowPKT,
@@ -702,6 +712,7 @@ export async function researchPublisherSite(
   const geminiResult = await researchSiteWithGeminiGrounding({
     domainName: normalized.domainName,
     websiteUrl: normalized.websiteUrl,
+    model,
     ...signals,
   });
 
@@ -718,11 +729,14 @@ export async function researchPublisherSite(
   return {
     websiteUrl: normalized.websiteUrl,
     domainName: cleanDomain,
+    siteName: geminiResult.siteName || cleanDomain,
     country: cleanCountry,
     category: cleanCategory,
     categories: cleanCategories,
     contactEmail: geminiResult.contactEmail,
     secondaryEmails: geminiResult.secondaryEmails.join(', '),
+    fitScore: geminiResult.fitScore,
+    qualityAnalysis: geminiResult.qualityAnalysis,
     researchStatus: 'Completed',
     remarks: geminiResult.remarks,
     researchedAtPKT: nowPKT,
@@ -735,7 +749,8 @@ export async function researchPublisherSite(
 
 export async function detectSiteCategoriesWithAiOverview(
   rawUrl: string,
-  existingCategories: string[] = []
+  existingCategories: string[] = [],
+  model?: GeminiModelId
 ): Promise<AiOverviewCategoriesPayload> {
   const normalized = normalizeWebsiteUrl(rawUrl);
   const nowPKT = formatPKTDateTime(new Date());
@@ -756,6 +771,7 @@ export async function detectSiteCategoriesWithAiOverview(
     domainName: normalized.domainName,
     websiteUrl: normalized.websiteUrl,
     existingCategories: cleanExisting,
+    model,
     ...signals,
   });
 
@@ -779,12 +795,15 @@ export async function detectSiteCategoriesWithAiOverview(
   return {
     websiteUrl: normalized.websiteUrl,
     domainName: normalized.domainName,
+    siteName: geminiResult.siteName || normalized.domainName,
     country: normalizeCountryName(geminiResult.country),
     category: formatCategoriesString(mergedCategories),
     categories: mergedCategories,
     newCategories,
     contactEmail: geminiResult.contactEmail,
     secondaryEmails: geminiResult.secondaryEmails.join(', '),
+    fitScore: geminiResult.fitScore,
+    qualityAnalysis: geminiResult.qualityAnalysis,
     aiOverview: geminiResult.aiOverview,
     categorySource: geminiResult.categorySource,
     searchQueries: geminiResult.searchQueries,

@@ -24,6 +24,18 @@ export type ReplyStatus =
 
 export type FitScore = 'High-Fit' | 'Medium-Fit' | 'Low-Fit' | 'Unscored';
 
+export type GeminiModelId = 'gemini-4-hydrogen' | 'gemini-3.1-flash-lite';
+
+export type GeminiConnectionStatus = 'untested' | 'testing' | 'connected' | 'error';
+
+export interface GeminiStatusInfo {
+  status: GeminiConnectionStatus;
+  model: GeminiModelId;
+  message: string;
+  checkedAtPKT?: string;
+  errorCode?: string;
+}
+
 export type SiteLanguage = 'es' | 'en' | 'other';
 
 export type NegotiationStage =
@@ -83,7 +95,8 @@ export type EmailHistoryStageLabel =
   | 'Stage 2 (35%)'
   | 'Stage 3 (Best Rate)'
   | 'Deal Confirmation'
-  | 'Publisher Reply';
+  | 'Publisher Reply'
+  | 'Reply Sent';
 
 export interface EmailHistoryEntry {
   id: string;
@@ -93,6 +106,9 @@ export interface EmailHistoryEntry {
   toEmail: string;
   subject: string;
   body: string;
+  detectedLanguage?: string;
+  translatedSubject?: string;
+  translatedBody?: string;
   timestampPKT: string;
   threadId: string;
   extractedPrice?: string;
@@ -157,6 +173,8 @@ export interface WebsiteRow {
   lastReplyDate: string;
   optedOut: boolean;
   researchedAtPKT?: string;
+  siteName?: string;
+  qualityAnalysis?: string;
   aiOverview?: string;
   categorySource?: 'google-ai-overview' | 'url-context' | 'page-inspection';
   searchQueries?: string[];
@@ -192,6 +210,9 @@ export interface OutreachDraft {
   negotiationOffer?: string;
   dealPrice?: string;
   threadId?: string;
+  replyMessageId?: string;
+  isEdited?: boolean;
+  suggestionKind?: 'negotiation' | 'followup' | 'reply';
   approvalStatus: 'Pending Approval' | 'Approved' | 'Skipped' | 'Sent' | 'Failed';
   scheduledForPKT?: string;
   errorReason?: string;
@@ -246,6 +267,10 @@ export interface GmailReplyItem {
   extractedTerms: string;
   numericPrice: number | null;
   matchType?: 'Thread Reply' | 'New Email (Matched)' | 'Domain Match';
+  detectedLanguage?: string;
+  translatedSubjectEn?: string;
+  translatedBodyEn?: string;
+  replyAnalysisSummary?: string;
 }
 
 export interface SheetConfig {
@@ -274,6 +299,10 @@ export interface OutreachSettings {
   autoNegotiateStage2: boolean;
   autoNegotiateStage3: boolean;
   autoDealConfirmation: boolean;
+  stage1Percent: number;
+  stage2Percent: number;
+  stage1MinPrice: number;
+  stage2Increment: number;
   maxNegotiationBudgetPercent: number;
   bounceRateThresholdPercent: number;
   outreachPaused: boolean;
@@ -282,8 +311,17 @@ export interface OutreachSettings {
   gmailDraftName: string;
   englishSubject: string;
   englishBody: string;
-  spanishSubject: string;
-  spanishBody: string;
+  spanishSubject?: string;
+  spanishBody?: string;
+  stage1Subject: string;
+  stage1Body: string;
+  stage2Subject: string;
+  stage2Body: string;
+  stage3Subject: string;
+  stage3Body: string;
+  dealConfirmationSubject: string;
+  dealConfirmationBody: string;
+  geminiModel?: GeminiModelId;
 }
 
 export interface FinalReportData {
@@ -349,8 +387,8 @@ export const SHEET_MASTER_HEADERS = [
   'Sender Account',
   'Final Price',
   'Negotiation Stage',
-  'Stage 1 Offer (20%)',
-  'Stage 2 Offer (35%)',
+  'Stage 1 Offer',
+  'Stage 2 Offer',
   'Publisher Counteroffer',
   'Negotiation Response',
   'Negotiation Status',

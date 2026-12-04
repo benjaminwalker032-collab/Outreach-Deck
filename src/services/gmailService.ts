@@ -1,5 +1,6 @@
 import { formatPKTDateTime, parsePKTDateTimeToMs } from '../shared/timezone.ts';
 import type { WebsiteRow } from '../shared/types.ts';
+import { isHtmlPayload, parseJsonResponse, tryParseJsonObject } from './apiJson.ts';
 
 const GMAIL_BASE = 'https://gmail.googleapis.com/gmail/v1/users/me';
 
@@ -103,10 +104,10 @@ export async function getGmailProfile(
     const err = await res.text();
     throw new Error(`Gmail profile error (${res.status}): ${err}`);
   }
-  const data = (await res.json()) as {
+  const data = await parseJsonResponse<{
     emailAddress: string;
     messagesTotal?: number;
-  };
+  }>(res, 'Gmail profile');
   return {
     emailAddress: data.emailAddress,
     messagesTotal: data.messagesTotal ?? 0,
@@ -134,9 +135,9 @@ export async function findOutreachDraft(
     };
   }
 
-  const listData = (await listRes.json()) as {
+  const listData = await parseJsonResponse<{
     drafts?: Array<{ id: string }>;
-  };
+  }>(listRes, 'Gmail drafts list');
 
   const drafts = listData.drafts || [];
   if (drafts.length === 0) {
@@ -151,10 +152,12 @@ export async function findOutreachDraft(
       headers: { Authorization: `Bearer ${token}` },
     });
     if (!detailRes.ok) continue;
-    const detail = (await detailRes.json()) as {
+    const detailParsed = await tryParseJsonObject<{
       id: string;
       message?: GmailMessage;
-    };
+    }>(detailRes);
+    if (!detailParsed.data) continue;
+    const detail = detailParsed.data;
     const subject = getHeader(detail.message?.payload?.headers, 'Subject');
     if (
       subject.toLowerCase().includes(targetDraftTitle.toLowerCase()) ||
@@ -280,12 +283,17 @@ export async function sendGmailEmail(
 
   if (!res.ok) {
     const errText = await res.text();
+    const contentType = res.headers.get('content-type') || '';
     let msg = `Gmail send error (${res.status})`;
-    try {
-      const parsed = JSON.parse(errText) as { error?: { message?: string } };
-      if (parsed.error?.message) msg = parsed.error.message;
-    } catch {
-      if (errText) msg = errText;
+    if (isHtmlPayload(contentType, errText)) {
+      msg = `Gmail API returned an HTML error page (${res.status}). Please retry in a moment.`;
+    } else {
+      try {
+        const parsed = JSON.parse(errText) as { error?: { message?: string } };
+        if (parsed.error?.message) msg = parsed.error.message;
+      } catch {
+        if (errText) msg = errText;
+      }
     }
 
     if (res.status === 401) {
@@ -311,10 +319,16 @@ export async function sendGmailEmail(
     return { ok: false, error: msg };
   }
 
-  const sent = (await res.json()) as { id: string; threadId: string };
-  if (!sent.id) {
-    return { ok: false, error: 'Gmail did not return a confirmed message ID.' };
+  const sentParsed = await tryParseJsonObject<{ id: string; threadId: string }>(res);
+  if (!sentParsed.data?.id) {
+    return {
+      ok: false,
+      error: sentParsed.isHtml
+        ? 'Gmail API returned an HTML page instead of a JSON confirmation.'
+        : 'Gmail did not return a confirmed message ID.',
+    };
   }
+  const sent = sentParsed.data;
 
   return {
     ok: true,
@@ -825,9 +839,9 @@ async function searchGmailMessageIds(
       }
     );
     if (!res.ok) return [];
-    const data = (await res.json()) as {
+    const data = await parseJsonResponse<{
       messages?: Array<{ id: string; threadId?: string }>;
-    };
+    }>(res, 'Gmail message search');
     return (data.messages || []).map((m) => m.id).filter(Boolean);
   } catch {
     return [];
@@ -895,11 +909,11 @@ export async function fetchThreadReplies(
             }
           );
           if (!res.ok) return;
-          fetchedThreadIds.add(threadId);
-          const threadData = (await res.json()) as {
+          const threadData = await parseJsonResponse<{
             id: string;
             messages?: GmailMessage[];
-          };
+          }>(res, 'Gmail thread fetch');
+          fetchedThreadIds.add(threadId);
           for (const msg of threadData.messages || []) {
             seenMessageIds.add(msg.id);
             const histItem = gmailMessageToHistoryItem(msg, senderEmail);
@@ -980,7 +994,7 @@ export async function fetchThreadReplies(
             }
           );
           if (!res.ok) return;
-          const msg = (await res.json()) as GmailMessage;
+          const msg = await parseJsonResponse<GmailMessage>(res, 'Gmail message fetch');
           seenMessageIds.add(msg.id);
 
           const headers = msg.payload?.headers;
@@ -1064,11 +1078,11 @@ export async function fetchThreadReplies(
             }
           );
           if (!res.ok) return;
-          fetchedThreadIds.add(threadId);
-          const threadData = (await res.json()) as {
+          const threadData = await parseJsonResponse<{
             id: string;
             messages?: GmailMessage[];
-          };
+          }>(res, 'Gmail thread fetch');
+          fetchedThreadIds.add(threadId);
           for (const msg of threadData.messages || []) {
             seenMessageIds.add(msg.id);
             const histItem = gmailMessageToHistoryItem(msg, senderEmail);
@@ -1188,10 +1202,19 @@ export async function inspectGmailThreadForReply(
     };
   }
 
-  const threadData = (await res.json()) as {
+  const threadParsed = await tryParseJsonObject<{
     id: string;
     messages?: GmailMessage[];
-  };
+  }>(res);
+  if (!threadParsed.data) {
+    return {
+      found: false,
+      error: threadParsed.isHtml
+        ? 'Gmail returned an HTML page instead of thread details. Please retry in a moment.'
+        : `Could not read original Gmail thread (${primaryThreadToInspect}). Manual review required.`,
+    };
+  }
+  const threadData = threadParsed.data;
   const messages = threadData.messages || [];
   if (messages.length === 0) {
     return {
@@ -1264,7 +1287,8 @@ export async function inspectGmailThreadForReply(
         }
       );
       if (fbRes.ok) {
-        const fbData = (await fbRes.json()) as { messages?: GmailMessage[] };
+        const fbParsed = await tryParseJsonObject<{ messages?: GmailMessage[] }>(fbRes);
+        const fbData = fbParsed.data || {};
         for (const msg of fbData.messages || []) {
           const from = getHeader(msg.payload?.headers, 'From').toLowerCase();
           if (!from || from.includes(lowerSender)) {

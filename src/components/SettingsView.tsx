@@ -1,15 +1,41 @@
-import React from 'react';
-import { LogOut, RefreshCw } from 'lucide-react';
-import type { OutreachSettings, SheetConfig } from '../shared/types.ts';
+import React, { useEffect, useState } from 'react';
+import {
+  AlertCircle,
+  CheckCircle2,
+  DollarSign,
+  FileText,
+  Loader2,
+  LogOut,
+  RefreshCw,
+  RotateCcw,
+  Save,
+  ShieldCheck,
+  Sparkles,
+} from 'lucide-react';
+import {
+  DEFAULT_PRICING_CONFIG,
+  DEFAULT_STAGE_TEMPLATES,
+  calculateStage1Offer,
+  calculateStage2Offer,
+} from '../shared/negotiationUtils.ts';
+import { DEFAULT_SETTINGS } from '../services/outreachUtils.ts';
+import type {
+  GeminiModelId,
+  GeminiStatusInfo,
+  OutreachSettings,
+  SheetConfig,
+} from '../shared/types.ts';
 
 interface SettingsViewProps {
   connectedEmail: string | null;
   connectedName: string | null;
   settings: OutreachSettings;
   sheetConfig: SheetConfig;
+  geminiStatus: GeminiStatusInfo;
+  onTestGeminiConnection: (modelOverride?: GeminiModelId) => void | Promise<void>;
   onUpdateSettings: (patch: Partial<OutreachSettings>) => void;
   onUpdateSheetConfig: (patch: Partial<SheetConfig>) => void;
-  onSignIn: () => void;
+  onSignIn: (loginHint?: string) => void | Promise<void>;
   onSignOut: () => void;
   onOpenImport: () => void;
 }
@@ -19,12 +45,194 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   connectedName,
   settings,
   sheetConfig,
+  geminiStatus,
+  onTestGeminiConnection,
   onUpdateSettings,
   onUpdateSheetConfig,
   onSignIn,
   onSignOut,
   onOpenImport,
 }) => {
+  const [targetEmail, setTargetEmail] = useState('');
+  const activeModel: GeminiModelId = settings.geminiModel || 'gemini-4-hydrogen';
+
+  const [pricingDraft, setPricingDraft] = useState({
+    stage1Percent: settings.stage1Percent ?? DEFAULT_PRICING_CONFIG.stage1Percent,
+    stage2Percent: settings.stage2Percent ?? DEFAULT_PRICING_CONFIG.stage2Percent,
+    stage1MinPrice: settings.stage1MinPrice ?? DEFAULT_PRICING_CONFIG.stage1MinPrice,
+    stage2Increment: settings.stage2Increment ?? DEFAULT_PRICING_CONFIG.stage2Increment,
+  });
+  const [pricingFeedback, setPricingFeedback] = useState<string>('');
+
+  const [templatesDraft, setTemplatesDraft] = useState({
+    stage1Subject: settings.stage1Subject ?? DEFAULT_STAGE_TEMPLATES.stage1Subject,
+    stage1Body: settings.stage1Body ?? DEFAULT_STAGE_TEMPLATES.stage1Body,
+    stage2Subject: settings.stage2Subject ?? DEFAULT_STAGE_TEMPLATES.stage2Subject,
+    stage2Body: settings.stage2Body ?? DEFAULT_STAGE_TEMPLATES.stage2Body,
+    stage3Subject: settings.stage3Subject ?? DEFAULT_STAGE_TEMPLATES.stage3Subject,
+    stage3Body: settings.stage3Body ?? DEFAULT_STAGE_TEMPLATES.stage3Body,
+    dealConfirmationSubject:
+      settings.dealConfirmationSubject ?? DEFAULT_STAGE_TEMPLATES.dealConfirmationSubject,
+    dealConfirmationBody:
+      settings.dealConfirmationBody ?? DEFAULT_STAGE_TEMPLATES.dealConfirmationBody,
+    englishSubject: settings.englishSubject ?? DEFAULT_SETTINGS.englishSubject,
+    englishBody: settings.englishBody ?? DEFAULT_SETTINGS.englishBody,
+  });
+  const [templatesFeedback, setTemplatesFeedback] = useState<string>('');
+
+  useEffect(() => {
+    setPricingDraft({
+      stage1Percent: settings.stage1Percent ?? DEFAULT_PRICING_CONFIG.stage1Percent,
+      stage2Percent: settings.stage2Percent ?? DEFAULT_PRICING_CONFIG.stage2Percent,
+      stage1MinPrice: settings.stage1MinPrice ?? DEFAULT_PRICING_CONFIG.stage1MinPrice,
+      stage2Increment: settings.stage2Increment ?? DEFAULT_PRICING_CONFIG.stage2Increment,
+    });
+  }, [
+    settings.stage1Percent,
+    settings.stage2Percent,
+    settings.stage1MinPrice,
+    settings.stage2Increment,
+  ]);
+
+  useEffect(() => {
+    setTemplatesDraft({
+      stage1Subject: settings.stage1Subject ?? DEFAULT_STAGE_TEMPLATES.stage1Subject,
+      stage1Body: settings.stage1Body ?? DEFAULT_STAGE_TEMPLATES.stage1Body,
+      stage2Subject: settings.stage2Subject ?? DEFAULT_STAGE_TEMPLATES.stage2Subject,
+      stage2Body: settings.stage2Body ?? DEFAULT_STAGE_TEMPLATES.stage2Body,
+      stage3Subject: settings.stage3Subject ?? DEFAULT_STAGE_TEMPLATES.stage3Subject,
+      stage3Body: settings.stage3Body ?? DEFAULT_STAGE_TEMPLATES.stage3Body,
+      dealConfirmationSubject:
+        settings.dealConfirmationSubject ?? DEFAULT_STAGE_TEMPLATES.dealConfirmationSubject,
+      dealConfirmationBody:
+        settings.dealConfirmationBody ?? DEFAULT_STAGE_TEMPLATES.dealConfirmationBody,
+      englishSubject: settings.englishSubject ?? DEFAULT_SETTINGS.englishSubject,
+      englishBody: settings.englishBody ?? DEFAULT_SETTINGS.englishBody,
+    });
+  }, [
+    settings.stage1Subject,
+    settings.stage1Body,
+    settings.stage2Subject,
+    settings.stage2Body,
+    settings.stage3Subject,
+    settings.stage3Body,
+    settings.dealConfirmationSubject,
+    settings.dealConfirmationBody,
+    settings.englishSubject,
+    settings.englishBody,
+  ]);
+
+  const handleSavePricing = () => {
+    const normalized = {
+      stage1Percent: Math.max(1, Math.min(100, Number(pricingDraft.stage1Percent) || DEFAULT_PRICING_CONFIG.stage1Percent)),
+      stage2Percent: Math.max(1, Math.min(100, Number(pricingDraft.stage2Percent) || DEFAULT_PRICING_CONFIG.stage2Percent)),
+      stage1MinPrice: Math.max(0, Number.isFinite(Number(pricingDraft.stage1MinPrice)) ? Number(pricingDraft.stage1MinPrice) : DEFAULT_PRICING_CONFIG.stage1MinPrice),
+      stage2Increment: Math.max(0, Number.isFinite(Number(pricingDraft.stage2Increment)) ? Number(pricingDraft.stage2Increment) : DEFAULT_PRICING_CONFIG.stage2Increment),
+    };
+    setPricingDraft(normalized);
+    onUpdateSettings(normalized);
+    setPricingFeedback(
+      'Pricing rules saved for future manual and automated outreach. Historical deals and quotes remain unchanged.'
+    );
+  };
+
+  const handleRestorePricingDefaults = () => {
+    setPricingDraft(DEFAULT_PRICING_CONFIG);
+    onUpdateSettings(DEFAULT_PRICING_CONFIG);
+    setPricingFeedback('Pricing configuration restored to defaults.');
+  };
+
+  const handleSaveTemplates = () => {
+    onUpdateSettings({
+      stage1Subject: templatesDraft.stage1Subject.trim() || DEFAULT_STAGE_TEMPLATES.stage1Subject,
+      stage1Body: templatesDraft.stage1Body.trim() || DEFAULT_STAGE_TEMPLATES.stage1Body,
+      stage2Subject: templatesDraft.stage2Subject.trim() || DEFAULT_STAGE_TEMPLATES.stage2Subject,
+      stage2Body: templatesDraft.stage2Body.trim() || DEFAULT_STAGE_TEMPLATES.stage2Body,
+      stage3Subject: templatesDraft.stage3Subject.trim() || DEFAULT_STAGE_TEMPLATES.stage3Subject,
+      stage3Body: templatesDraft.stage3Body.trim() || DEFAULT_STAGE_TEMPLATES.stage3Body,
+      dealConfirmationSubject:
+        templatesDraft.dealConfirmationSubject.trim() ||
+        DEFAULT_STAGE_TEMPLATES.dealConfirmationSubject,
+      dealConfirmationBody:
+        templatesDraft.dealConfirmationBody.trim() ||
+        DEFAULT_STAGE_TEMPLATES.dealConfirmationBody,
+      englishSubject: templatesDraft.englishSubject.trim() || DEFAULT_SETTINGS.englishSubject,
+      englishBody: templatesDraft.englishBody.trim() || DEFAULT_SETTINGS.englishBody,
+    });
+    setTemplatesFeedback(
+      'English email templates saved. Changes will apply to future outgoing emails without affecting past conversations.'
+    );
+  };
+
+  const handleRestoreSingleTemplate = (
+    key: 'stage1' | 'stage2' | 'stage3' | 'confirmation' | 'initial'
+  ) => {
+    if (key === 'stage1') {
+      const patch = {
+        stage1Subject: DEFAULT_STAGE_TEMPLATES.stage1Subject,
+        stage1Body: DEFAULT_STAGE_TEMPLATES.stage1Body,
+      };
+      setTemplatesDraft((prev) => ({ ...prev, ...patch }));
+      onUpdateSettings(patch);
+      setTemplatesFeedback('Stage 1 email template restored to default.');
+    } else if (key === 'stage2') {
+      const patch = {
+        stage2Subject: DEFAULT_STAGE_TEMPLATES.stage2Subject,
+        stage2Body: DEFAULT_STAGE_TEMPLATES.stage2Body,
+      };
+      setTemplatesDraft((prev) => ({ ...prev, ...patch }));
+      onUpdateSettings(patch);
+      setTemplatesFeedback('Stage 2 email template restored to default.');
+    } else if (key === 'stage3') {
+      const patch = {
+        stage3Subject: DEFAULT_STAGE_TEMPLATES.stage3Subject,
+        stage3Body: DEFAULT_STAGE_TEMPLATES.stage3Body,
+      };
+      setTemplatesDraft((prev) => ({ ...prev, ...patch }));
+      onUpdateSettings(patch);
+      setTemplatesFeedback('Stage 3 email template restored to default.');
+    } else if (key === 'confirmation') {
+      const patch = {
+        dealConfirmationSubject: DEFAULT_STAGE_TEMPLATES.dealConfirmationSubject,
+        dealConfirmationBody: DEFAULT_STAGE_TEMPLATES.dealConfirmationBody,
+      };
+      setTemplatesDraft((prev) => ({ ...prev, ...patch }));
+      onUpdateSettings(patch);
+      setTemplatesFeedback('Confirmation message template restored to default.');
+    } else {
+      const patch = {
+        englishSubject: DEFAULT_SETTINGS.englishSubject,
+        englishBody: DEFAULT_SETTINGS.englishBody,
+      };
+      setTemplatesDraft((prev) => ({ ...prev, ...patch }));
+      onUpdateSettings(patch);
+      setTemplatesFeedback('Initial outreach email template restored to default.');
+    }
+  };
+
+  const handleRestoreAllTemplates = () => {
+    const patch = {
+      stage1Subject: DEFAULT_STAGE_TEMPLATES.stage1Subject,
+      stage1Body: DEFAULT_STAGE_TEMPLATES.stage1Body,
+      stage2Subject: DEFAULT_STAGE_TEMPLATES.stage2Subject,
+      stage2Body: DEFAULT_STAGE_TEMPLATES.stage2Body,
+      stage3Subject: DEFAULT_STAGE_TEMPLATES.stage3Subject,
+      stage3Body: DEFAULT_STAGE_TEMPLATES.stage3Body,
+      dealConfirmationSubject: DEFAULT_STAGE_TEMPLATES.dealConfirmationSubject,
+      dealConfirmationBody: DEFAULT_STAGE_TEMPLATES.dealConfirmationBody,
+      englishSubject: DEFAULT_SETTINGS.englishSubject,
+      englishBody: DEFAULT_SETTINGS.englishBody,
+    };
+    setTemplatesDraft(patch);
+    onUpdateSettings(patch);
+    setTemplatesFeedback('All email templates restored to English defaults.');
+  };
+
+  const previewLowStage1 = calculateStage1Offer('$30', pricingDraft);
+  const previewLowStage2 = calculateStage2Offer('$30', pricingDraft);
+  const previewHighStage1 = calculateStage1Offer('$100', pricingDraft);
+  const previewHighStage2 = calculateStage2Offer('$100', pricingDraft);
+
   return (
     <div className="space-y-6">
       {/* Connected Account */}
@@ -47,14 +255,22 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   {connectedEmail}
                 </p>
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="email"
+                  value={targetEmail}
+                  onChange={(e) => setTargetEmail(e.target.value)}
+                  placeholder="Target Gmail (optional, e.g. benjamin.outreach2@gmail.com)"
+                  aria-label="Target Google account email"
+                  className="w-64 rounded-md border border-slate-200 px-3 py-1.5 text-xs text-slate-800 placeholder:text-slate-400"
+                />
                 <button
                   type="button"
-                  onClick={onSignIn}
+                  onClick={() => onSignIn(targetEmail.trim() || undefined)}
                   className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
                 >
                   <RefreshCw className="h-3.5 w-3.5" />
-                  Switch / Refresh Token
+                  {targetEmail.trim() ? 'Connect Target Account' : 'Switch / Refresh Token'}
                 </button>
                 <button
                   type="button"
@@ -67,42 +283,179 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </div>
             </>
           ) : (
-            <button
-              type="button"
-              onClick={onSignIn}
-              className="gsi-material-button"
-            >
-              <div className="gsi-material-button-state" />
-              <div className="gsi-material-button-content-wrapper">
-                <div className="gsi-material-button-icon">
-                  <svg
-                    version="1.1"
-                    xmlns="http://www.w3.org/2000/svg"
-                    viewBox="0 0 48 48"
-                    style={{ display: 'block' }}
-                  >
-                    <path
-                      fill="#EA4335"
-                      d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"
-                    />
-                    <path
-                      fill="#4285F4"
-                      d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"
-                    />
-                    <path
-                      fill="#FBBC05"
-                      d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"
-                    />
-                    <path
-                      fill="#34A853"
-                      d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"
-                    />
-                  </svg>
+            <div className="flex flex-wrap items-center gap-3">
+              <input
+                type="email"
+                value={targetEmail}
+                onChange={(e) => setTargetEmail(e.target.value)}
+                placeholder="Target Gmail (optional, e.g. benjamin.outreach2@gmail.com)"
+                aria-label="Target Google account email"
+                className="w-72 rounded-md border border-slate-200 px-3 py-2 text-xs text-slate-800 placeholder:text-slate-400"
+              />
+              <button
+                type="button"
+                onClick={() => onSignIn(targetEmail.trim() || undefined)}
+                className="gsi-material-button"
+              >
+                <div className="gsi-material-button-state" />
+                <div className="gsi-material-button-content-wrapper">
+                  <div className="gsi-material-button-icon">
+                    <svg
+                      version="1.1"
+                      xmlns="http://www.w3.org/2000/svg"
+                      viewBox="0 0 48 48"
+                      style={{ display: 'block' }}
+                    >
+                      <path
+                        fill="#EA4335"
+                        d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"
+                      />
+                      <path
+                        fill="#4285F4"
+                        d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"
+                      />
+                      <path
+                        fill="#FBBC05"
+                        d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"
+                      />
+                      <path
+                        fill="#34A853"
+                        d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"
+                      />
+                    </svg>
+                  </div>
+                  <span>Sign in with Google</span>
                 </div>
-                <span>Sign in with Google</span>
-              </div>
-            </button>
+              </button>
+            </div>
           )}
+        </div>
+
+        <p className="mt-3 text-[11px] leading-relaxed text-slate-500">
+          Connecting a separate outreach Gmail (such as <span className="font-mono-tabular text-slate-700">benjamin.outreach2@gmail.com</span>)? Enter the address above and allow popups, then check all Gmail and Google Sheets permission boxes. If Google displays <span className="font-medium text-slate-700">Access blocked (403: access_denied)</span>, add that email under <span className="font-medium text-slate-700">Google Cloud Console → OAuth consent screen → Test users</span> for the project owner account.
+        </p>
+      </div>
+
+      {/* Gemini Connection Status */}
+      <div className="rounded-lg border border-slate-200 bg-white p-6">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div>
+            <div className="flex items-center gap-2">
+              <Sparkles className="h-4 w-4 text-blue-700" />
+              <h2 className="text-base font-semibold text-slate-900">
+                Gemini Connection Status
+              </h2>
+            </div>
+            <p className="mt-1 text-xs text-slate-500">
+              Server-side Google Gen AI SDK integration using the runtime <span className="font-mono-tabular font-medium text-slate-700">GEMINI_API_KEY</span> secret (never exposed in frontend code or browser storage).
+            </p>
+          </div>
+
+          <button
+            type="button"
+            disabled={geminiStatus.status === 'testing'}
+            onClick={() => onTestGeminiConnection(activeModel)}
+            className="inline-flex items-center gap-1.5 rounded-md bg-blue-700 px-3.5 py-2 text-xs font-medium text-white hover:bg-blue-800 disabled:opacity-60 whitespace-nowrap"
+          >
+            {geminiStatus.status === 'testing' ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <RefreshCw className="h-3.5 w-3.5" />
+            )}
+            {geminiStatus.status === 'testing'
+              ? 'Testing Connection...'
+              : 'Test Gemini Connection'}
+          </button>
+        </div>
+
+        <div className="mt-4 grid grid-cols-1 gap-4 border-t border-slate-100 pt-4 sm:grid-cols-2">
+          <div>
+            <label
+              htmlFor="gemini-model-select"
+              className="block text-xs font-medium text-slate-700"
+            >
+              Selected Gemini Model
+            </label>
+            <select
+              id="gemini-model-select"
+              value={activeModel}
+              onChange={(e) =>
+                onUpdateSettings({
+                  geminiModel: e.target.value as GeminiModelId,
+                })
+              }
+              className="mt-1 w-full rounded-md border border-slate-200 bg-white px-3 py-1.5 text-sm text-slate-900"
+            >
+              <option value="gemini-4-hydrogen">
+                gemini-4-hydrogen (Default — Search Grounding &amp; Reasoning)
+              </option>
+              <option value="gemini-3.1-flash-lite">
+                gemini-3.1-flash-lite (Fast, High-Quota)
+              </option>
+            </select>
+            <p className="mt-1 text-[11px] text-slate-500">
+              Active model:{' '}
+              <span className="font-mono-tabular font-medium text-slate-800">
+                {geminiStatus.model || activeModel}
+              </span>
+            </p>
+          </div>
+
+          <div className="rounded-md border border-slate-200 bg-slate-50/70 p-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-medium text-slate-600">
+                Live API Status
+              </span>
+              {geminiStatus.status === 'connected' ? (
+                <span className="inline-flex items-center gap-1 rounded bg-emerald-50 px-2 py-0.5 text-xs font-semibold text-emerald-800">
+                  <CheckCircle2 className="h-3.5 w-3.5" />
+                  Connected
+                </span>
+              ) : geminiStatus.status === 'testing' ? (
+                <span className="inline-flex items-center gap-1 rounded bg-blue-50 px-2 py-0.5 text-xs font-semibold text-blue-800">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  Verifying...
+                </span>
+              ) : geminiStatus.status === 'error' ? (
+                <span className="inline-flex items-center gap-1 rounded bg-rose-50 px-2 py-0.5 text-xs font-semibold text-rose-800">
+                  <AlertCircle className="h-3.5 w-3.5" />
+                  Connection Error
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-1 rounded bg-slate-200 px-2 py-0.5 text-xs font-semibold text-slate-700">
+                  <ShieldCheck className="h-3.5 w-3.5" />
+                  Not Tested
+                </span>
+              )}
+            </div>
+
+            <p
+              className={`mt-2 text-xs leading-relaxed ${
+                geminiStatus.status === 'error'
+                  ? 'font-medium text-rose-800'
+                  : geminiStatus.status === 'connected'
+                    ? 'text-emerald-900'
+                    : 'text-slate-600'
+              }`}
+            >
+              {geminiStatus.message}
+            </p>
+
+            {geminiStatus.checkedAtPKT && (
+              <p className="mt-1.5 font-mono-tabular text-[11px] text-slate-500">
+                Last checked (PKT): {geminiStatus.checkedAtPKT}
+                {geminiStatus.errorCode ? ` · Code: ${geminiStatus.errorCode}` : ''}
+              </p>
+            )}
+
+            {geminiStatus.status === 'error' && (
+              <p className="mt-1.5 text-[11px] text-slate-600">
+                Update <span className="font-mono-tabular font-medium">GEMINI_API_KEY</span> in Google AI Studio{' '}
+                <span className="font-medium">Settings → Secrets</span>, then click{' '}
+                <span className="font-medium">Test Gemini Connection</span>.
+              </p>
+            )}
+          </div>
         </div>
       </div>
 
@@ -294,7 +647,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               }
               className="h-4 w-4 rounded border-slate-300 text-blue-700"
             />
-            Automatically send Stage 1 negotiation offer (20% of quoted price) on reply sync
+            Automatically send Stage 1 negotiation offer ({settings.stage1Percent ?? 20}% of quoted price, min ${settings.stage1MinPrice ?? 10}) on reply sync
           </label>
           <label className="flex items-center gap-2">
             <input
@@ -305,7 +658,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               }
               className="h-4 w-4 rounded border-slate-300 text-blue-700"
             />
-            Automatically send Stage 2 negotiation offer (35% of original quote) when Stage 1 is rejected or countered
+            Automatically send Stage 2 negotiation offer ({settings.stage2Percent ?? 35}% of original quote, or Stage 1 + ${settings.stage2Increment ?? 5} when below minimum) when Stage 1 is rejected or countered
           </label>
           <label className="flex items-center gap-2">
             <input
@@ -340,6 +693,539 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               Resume Paused Outreach
             </button>
           )}
+        </div>
+      </div>
+
+      {/* Pricing Configuration */}
+      <div className="rounded-lg border border-slate-200 bg-white p-6">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div>
+            <div className="flex items-center gap-2">
+              <DollarSign className="h-4 w-4 text-blue-700" />
+              <h2 className="text-base font-semibold text-slate-900">
+                Pricing Configuration
+              </h2>
+            </div>
+            <p className="mt-1 text-xs text-slate-500">
+              Configure Stage 1 and Stage 2 negotiation percentages, minimum Stage 1 floor price, and Stage 2 increment. Applied to future manual and automated outreach without changing historical prices.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={handleRestorePricingDefaults}
+              className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              Restore Defaults
+            </button>
+            <button
+              type="button"
+              onClick={handleSavePricing}
+              className="inline-flex items-center gap-1.5 rounded-md bg-blue-700 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-blue-800 whitespace-nowrap"
+            >
+              <Save className="h-3.5 w-3.5" />
+              Save Pricing Settings
+            </button>
+          </div>
+        </div>
+
+        <div className="mt-4 grid grid-cols-1 gap-4 border-t border-slate-100 pt-4 sm:grid-cols-2 lg:grid-cols-4">
+          <div>
+            <label
+              htmlFor="stage1-percent-input"
+              className="block text-xs font-medium text-slate-700"
+            >
+              Stage 1 Pricing Percentage (%)
+            </label>
+            <input
+              id="stage1-percent-input"
+              type="number"
+              min={1}
+              max={100}
+              step={1}
+              value={pricingDraft.stage1Percent}
+              onChange={(e) => {
+                setPricingFeedback('');
+                setPricingDraft((prev) => ({
+                  ...prev,
+                  stage1Percent: Number(e.target.value),
+                }));
+              }}
+              className="mt-1 w-full rounded-md border border-slate-200 px-3 py-1.5 font-mono-tabular text-sm"
+            />
+          </div>
+
+          <div>
+            <label
+              htmlFor="stage2-percent-input"
+              className="block text-xs font-medium text-slate-700"
+            >
+              Stage 2 Pricing Percentage (%)
+            </label>
+            <input
+              id="stage2-percent-input"
+              type="number"
+              min={1}
+              max={100}
+              step={1}
+              value={pricingDraft.stage2Percent}
+              onChange={(e) => {
+                setPricingFeedback('');
+                setPricingDraft((prev) => ({
+                  ...prev,
+                  stage2Percent: Number(e.target.value),
+                }));
+              }}
+              className="mt-1 w-full rounded-md border border-slate-200 px-3 py-1.5 font-mono-tabular text-sm"
+            />
+          </div>
+
+          <div>
+            <label
+              htmlFor="stage1-min-price-input"
+              className="block text-xs font-medium text-slate-700"
+            >
+              Minimum Stage 1 Price ($)
+            </label>
+            <input
+              id="stage1-min-price-input"
+              type="number"
+              min={0}
+              step={1}
+              value={pricingDraft.stage1MinPrice}
+              onChange={(e) => {
+                setPricingFeedback('');
+                setPricingDraft((prev) => ({
+                  ...prev,
+                  stage1MinPrice: Number(e.target.value),
+                }));
+              }}
+              className="mt-1 w-full rounded-md border border-slate-200 px-3 py-1.5 font-mono-tabular text-sm"
+            />
+          </div>
+
+          <div>
+            <label
+              htmlFor="stage2-increment-input"
+              className="block text-xs font-medium text-slate-700"
+            >
+              Stage 2 Increment Below Minimum ($)
+            </label>
+            <input
+              id="stage2-increment-input"
+              type="number"
+              min={0}
+              step={1}
+              value={pricingDraft.stage2Increment}
+              onChange={(e) => {
+                setPricingFeedback('');
+                setPricingDraft((prev) => ({
+                  ...prev,
+                  stage2Increment: Number(e.target.value),
+                }));
+              }}
+              className="mt-1 w-full rounded-md border border-slate-200 px-3 py-1.5 font-mono-tabular text-sm"
+            />
+          </div>
+        </div>
+
+        <div className="mt-4 grid grid-cols-1 gap-3 rounded-md border border-slate-200 bg-slate-50/70 p-3.5 text-xs text-slate-700 sm:grid-cols-2">
+          <div>
+            <p className="font-semibold text-slate-900">
+              Low Quote Preview ($30 Publisher Quote)
+            </p>
+            <p className="mt-1">
+              Stage 1 ({pricingDraft.stage1Percent}%):{' '}
+              <span className="font-mono-tabular font-semibold text-blue-700">
+                {previewLowStage1.formattedOffer}
+              </span>
+              {previewLowStage1.usedMinimumFloor ? ' (minimum floor applied)' : ''}
+              {' · '}
+              Stage 2:{' '}
+              <span className="font-mono-tabular font-semibold text-slate-900">
+                {previewLowStage2.formattedOffer}
+              </span>
+              {previewLowStage2.usedMinimumFloor
+                ? ` (Stage 1 + $${pricingDraft.stage2Increment})`
+                : ` (${pricingDraft.stage2Percent}%)`}
+            </p>
+          </div>
+          <div>
+            <p className="font-semibold text-slate-900">
+              Standard Quote Preview ($100 Publisher Quote)
+            </p>
+            <p className="mt-1">
+              Stage 1 ({pricingDraft.stage1Percent}%):{' '}
+              <span className="font-mono-tabular font-semibold text-blue-700">
+                {previewHighStage1.formattedOffer}
+              </span>
+              {' · '}
+              Stage 2 ({pricingDraft.stage2Percent}%):{' '}
+              <span className="font-mono-tabular font-semibold text-slate-900">
+                {previewHighStage2.formattedOffer}
+              </span>
+            </p>
+          </div>
+        </div>
+
+        {pricingFeedback && (
+          <p className="mt-3 flex items-center gap-1.5 text-xs font-medium text-emerald-700">
+            <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+            {pricingFeedback}
+          </p>
+        )}
+      </div>
+
+      {/* Email Templates */}
+      <div className="rounded-lg border border-slate-200 bg-white p-6">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div>
+            <div className="flex items-center gap-2">
+              <FileText className="h-4 w-4 text-blue-700" />
+              <h2 className="text-base font-semibold text-slate-900">
+                Email Templates (English)
+              </h2>
+            </div>
+            <p className="mt-1 text-xs text-slate-500">
+              Edit and save templates for each outreach stage. Changes apply only to future outgoing emails and never send emails automatically.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={handleRestoreAllTemplates}
+              className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              Restore All Defaults
+            </button>
+            <button
+              type="button"
+              onClick={handleSaveTemplates}
+              className="inline-flex items-center gap-1.5 rounded-md bg-blue-700 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-blue-800 whitespace-nowrap"
+            >
+              <Save className="h-3.5 w-3.5" />
+              Save Email Templates
+            </button>
+          </div>
+        </div>
+
+        <p className="mt-3 rounded-md border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] text-slate-600">
+          Supported placeholders:{' '}
+          <span className="font-mono-tabular text-slate-800">
+            {'{{greetingName}}'}, {'{{websiteName}}'}, {'{{domain}}'}, {'{{offerPrice}}'}, {'{{dealPrice}}'}, {'{{quotedPrice}}'}, {'{{senderName}}'}, {'{{senderEmail}}'}
+          </span>
+        </p>
+
+        {templatesFeedback && (
+          <p className="mt-3 flex items-center gap-1.5 text-xs font-medium text-emerald-700">
+            <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+            {templatesFeedback}
+          </p>
+        )}
+
+        <div className="mt-4 space-y-5 border-t border-slate-100 pt-4">
+          {/* 1. Stage 1 Email Template */}
+          <div className="rounded-md border border-slate-200 p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-xs font-semibold text-slate-900">
+                  1. Stage 1 Email Template
+                </h3>
+                <p className="text-[11px] text-slate-500">
+                  Uses {'{{offerPrice}}'} (Stage 1 calculated offer) and {'{{senderName}}'}.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => handleRestoreSingleTemplate('stage1')}
+                className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
+              >
+                <RotateCcw className="h-3 w-3" />
+                Restore Default
+              </button>
+            </div>
+            <div className="mt-3 space-y-2.5">
+              <div>
+                <label className="block text-[11px] font-medium text-slate-700">
+                  Subject (Fallback when thread subject is unavailable)
+                </label>
+                <input
+                  type="text"
+                  value={templatesDraft.stage1Subject}
+                  onChange={(e) => {
+                    setTemplatesFeedback('');
+                    setTemplatesDraft((prev) => ({
+                      ...prev,
+                      stage1Subject: e.target.value,
+                    }));
+                  }}
+                  className="mt-1 w-full rounded-md border border-slate-200 px-3 py-1.5 text-xs"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-medium text-slate-700">
+                  Body
+                </label>
+                <textarea
+                  rows={6}
+                  value={templatesDraft.stage1Body}
+                  onChange={(e) => {
+                    setTemplatesFeedback('');
+                    setTemplatesDraft((prev) => ({
+                      ...prev,
+                      stage1Body: e.target.value,
+                    }));
+                  }}
+                  className="mt-1 w-full rounded-md border border-slate-200 p-2.5 font-sans text-xs leading-relaxed"
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* 2. Stage 2 Email Template */}
+          <div className="rounded-md border border-slate-200 p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-xs font-semibold text-slate-900">
+                  2. Stage 2 Email Template
+                </h3>
+                <p className="text-[11px] text-slate-500">
+                  Uses {'{{offerPrice}}'} (Stage 2 calculated offer) and {'{{senderName}}'}.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => handleRestoreSingleTemplate('stage2')}
+                className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
+              >
+                <RotateCcw className="h-3 w-3" />
+                Restore Default
+              </button>
+            </div>
+            <div className="mt-3 space-y-2.5">
+              <div>
+                <label className="block text-[11px] font-medium text-slate-700">
+                  Subject (Fallback when thread subject is unavailable)
+                </label>
+                <input
+                  type="text"
+                  value={templatesDraft.stage2Subject}
+                  onChange={(e) => {
+                    setTemplatesFeedback('');
+                    setTemplatesDraft((prev) => ({
+                      ...prev,
+                      stage2Subject: e.target.value,
+                    }));
+                  }}
+                  className="mt-1 w-full rounded-md border border-slate-200 px-3 py-1.5 text-xs"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-medium text-slate-700">
+                  Body
+                </label>
+                <textarea
+                  rows={6}
+                  value={templatesDraft.stage2Body}
+                  onChange={(e) => {
+                    setTemplatesFeedback('');
+                    setTemplatesDraft((prev) => ({
+                      ...prev,
+                      stage2Body: e.target.value,
+                    }));
+                  }}
+                  className="mt-1 w-full rounded-md border border-slate-200 p-2.5 font-sans text-xs leading-relaxed"
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* 3. Stage 3 Email Template */}
+          <div className="rounded-md border border-slate-200 p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-xs font-semibold text-slate-900">
+                  3. Stage 3 Email Template
+                </h3>
+                <p className="text-[11px] text-slate-500">
+                  Requests the publisher&apos;s best discounted rate using {'{{senderName}}'}.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => handleRestoreSingleTemplate('stage3')}
+                className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
+              >
+                <RotateCcw className="h-3 w-3" />
+                Restore Default
+              </button>
+            </div>
+            <div className="mt-3 space-y-2.5">
+              <div>
+                <label className="block text-[11px] font-medium text-slate-700">
+                  Subject (Fallback when thread subject is unavailable)
+                </label>
+                <input
+                  type="text"
+                  value={templatesDraft.stage3Subject}
+                  onChange={(e) => {
+                    setTemplatesFeedback('');
+                    setTemplatesDraft((prev) => ({
+                      ...prev,
+                      stage3Subject: e.target.value,
+                    }));
+                  }}
+                  className="mt-1 w-full rounded-md border border-slate-200 px-3 py-1.5 text-xs"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-medium text-slate-700">
+                  Body
+                </label>
+                <textarea
+                  rows={5}
+                  value={templatesDraft.stage3Body}
+                  onChange={(e) => {
+                    setTemplatesFeedback('');
+                    setTemplatesDraft((prev) => ({
+                      ...prev,
+                      stage3Body: e.target.value,
+                    }));
+                  }}
+                  className="mt-1 w-full rounded-md border border-slate-200 p-2.5 font-sans text-xs leading-relaxed"
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* 4. Confirmation Message Template */}
+          <div className="rounded-md border border-slate-200 p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-xs font-semibold text-slate-900">
+                  4. Confirmation Message Template
+                </h3>
+                <p className="text-[11px] text-slate-500">
+                  Uses {'{{dealPrice}}'}, {'{{domain}}'}, {'{{websiteName}}'}, and {'{{senderName}}'}.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => handleRestoreSingleTemplate('confirmation')}
+                className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
+              >
+                <RotateCcw className="h-3 w-3" />
+                Restore Default
+              </button>
+            </div>
+            <div className="mt-3 space-y-2.5">
+              <div>
+                <label className="block text-[11px] font-medium text-slate-700">
+                  Subject (Fallback when thread subject is unavailable)
+                </label>
+                <input
+                  type="text"
+                  value={templatesDraft.dealConfirmationSubject}
+                  onChange={(e) => {
+                    setTemplatesFeedback('');
+                    setTemplatesDraft((prev) => ({
+                      ...prev,
+                      dealConfirmationSubject: e.target.value,
+                    }));
+                  }}
+                  className="mt-1 w-full rounded-md border border-slate-200 px-3 py-1.5 text-xs"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-medium text-slate-700">
+                  Body
+                </label>
+                <textarea
+                  rows={7}
+                  value={templatesDraft.dealConfirmationBody}
+                  onChange={(e) => {
+                    setTemplatesFeedback('');
+                    setTemplatesDraft((prev) => ({
+                      ...prev,
+                      dealConfirmationBody: e.target.value,
+                    }));
+                  }}
+                  className="mt-1 w-full rounded-md border border-slate-200 p-2.5 font-sans text-xs leading-relaxed"
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* 5. Initial Outreach Email Template */}
+          <div className="rounded-md border border-slate-200 p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-xs font-semibold text-slate-900">
+                  5. Initial Outreach Email Template (English)
+                </h3>
+                <p className="text-[11px] text-slate-500">
+                  Uses {'{{greetingName}}'} (Website Name or generic fallback), {'{{domain}}'}, {'{{category}}'}, {'{{senderName}}'}, and {'{{senderEmail}}'}.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => handleRestoreSingleTemplate('initial')}
+                className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
+              >
+                <RotateCcw className="h-3 w-3" />
+                Restore Default
+              </button>
+            </div>
+            <div className="mt-3 space-y-2.5">
+              <div>
+                <label className="block text-[11px] font-medium text-slate-700">
+                  Subject
+                </label>
+                <input
+                  type="text"
+                  value={templatesDraft.englishSubject}
+                  onChange={(e) => {
+                    setTemplatesFeedback('');
+                    setTemplatesDraft((prev) => ({
+                      ...prev,
+                      englishSubject: e.target.value,
+                    }));
+                  }}
+                  className="mt-1 w-full rounded-md border border-slate-200 px-3 py-1.5 text-xs"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-medium text-slate-700">
+                  Body
+                </label>
+                <textarea
+                  rows={8}
+                  value={templatesDraft.englishBody}
+                  onChange={(e) => {
+                    setTemplatesFeedback('');
+                    setTemplatesDraft((prev) => ({
+                      ...prev,
+                      englishBody: e.target.value,
+                    }));
+                  }}
+                  className="mt-1 w-full rounded-md border border-slate-200 p-2.5 font-sans text-xs leading-relaxed"
+                />
+              </div>
+            </div>
+          </div>
+
+          <div className="flex justify-end">
+            <button
+              type="button"
+              onClick={handleSaveTemplates}
+              className="inline-flex items-center gap-1.5 rounded-md bg-blue-700 px-4 py-2 text-xs font-medium text-white hover:bg-blue-800 whitespace-nowrap"
+            >
+              <Save className="h-3.5 w-3.5" />
+              Save Email Templates
+            </button>
+          </div>
         </div>
       </div>
 

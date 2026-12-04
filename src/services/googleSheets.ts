@@ -16,6 +16,7 @@ import {
 import { formatPKTDateTime } from '../shared/timezone.ts';
 import { normalizeWebsiteUrl } from '../shared/urlUtils.ts';
 import type { ImportedSiteInput } from './outreachUtils.ts';
+import { isHtmlPayload, parseJsonResponse } from './apiJson.ts';
 
 const SHEETS_BASE = 'https://sheets.googleapis.com/v4/spreadsheets';
 
@@ -42,12 +43,17 @@ async function sheetsFetch<T>(
 
   if (!res.ok) {
     const errText = await res.text();
+    const contentType = res.headers.get('content-type') || '';
     let msg = `Google Sheets API error (${res.status})`;
-    try {
-      const parsed = JSON.parse(errText) as { error?: { message?: string } };
-      if (parsed.error?.message) msg = parsed.error.message;
-    } catch {
-      if (errText) msg = errText;
+    if (isHtmlPayload(contentType, errText)) {
+      msg = `Google Sheets API returned an HTML error page (${res.status}). Please retry in a moment.`;
+    } else {
+      try {
+        const parsed = JSON.parse(errText) as { error?: { message?: string } };
+        if (parsed.error?.message) msg = parsed.error.message;
+      } catch {
+        if (errText) msg = errText;
+      }
     }
     if (res.status === 401) {
       msg = 'Google session expired or unauthorized. Click "Sign in with Google" to reconnect.';
@@ -57,7 +63,7 @@ async function sheetsFetch<T>(
     throw new Error(msg);
   }
 
-  return (await res.json()) as T;
+  return parseJsonResponse<T>(res, 'Google Sheets API');
 }
 
 export interface SpreadsheetMetadata {
@@ -527,7 +533,7 @@ export async function readMasterRows(
             termsOffered: '',
             nextFollowUpDate: '',
             fitScore: 'Unscored',
-            language: 'other',
+            language: 'en',
             gmailThreadId: '',
             gmailMessageId: '',
             senderAccount: '',
@@ -545,6 +551,15 @@ export async function readMasterRows(
   const colIdx = (names: string[], fallback: number): number => {
     for (const name of names) {
       const idx = headerRow.indexOf(name);
+      if (idx !== -1) return idx;
+    }
+    return fallback;
+  };
+  const colIdxPrefix = (prefixes: string[], names: string[], fallback: number): number => {
+    const exact = colIdx(names, -1);
+    if (exact !== -1) return exact;
+    for (const prefix of prefixes) {
+      const idx = headerRow.findIndex((h) => h.startsWith(prefix));
       if (idx !== -1) return idx;
     }
     return fallback;
@@ -588,9 +603,11 @@ export async function readMasterRows(
         (r[colIdx(['negotiation stage'], 20)] as WebsiteRow['negotiationStage']) ||
         'None',
       negotiationOffer:
-        r[colIdx(['stage 1 offer (20%)', 'initial offer (20%)', 'negotiation offer'], 21)] ||
+        r[colIdxPrefix(['stage 1 offer', 'initial offer'], ['stage 1 offer', 'stage 1 offer (20%)', 'initial offer (20%)', 'negotiation offer'], 21)] ||
         '',
-      negotiationStage2Offer: r[colIdx(['stage 2 offer (35%)'], 22)] || '',
+      negotiationStage2Offer:
+        r[colIdxPrefix(['stage 2 offer'], ['stage 2 offer', 'stage 2 offer (35%)'], 22)] ||
+        '',
       publisherCounteroffer: r[colIdx(['publisher counteroffer'], 23)] || '',
       negotiationResponse: r[colIdx(['negotiation response'], 24)] || '',
       negotiationOutcome:
@@ -603,8 +620,7 @@ export async function readMasterRows(
       nextFollowUpDate: r[colIdx(['next follow-up date'], 13)] || '',
       fitScore: 'Unscored',
       secondaryEmails: r[colIdx(['secondary emails'], 14)] || '',
-      language:
-        (r[colIdx(['language'], 15)] as WebsiteRow['language']) || 'other',
+      language: 'en',
       gmailThreadId: r[colIdx(['gmail thread id'], 16)] || '',
       gmailMessageId: '',
       followUpCount: Number(r[colIdx(['follow-up count'], 17)]) || 0,
@@ -738,7 +754,7 @@ export async function syncMasterRowsToSheet(
       pick(row.termsOffered, 12),
       pick(row.nextFollowUpDate, 13),
       pick(row.secondaryEmails, 14),
-      row.language,
+      'en',
       pick(row.gmailThreadId, 16),
       Math.max(row.followUpCount || 0, Number(prev[17]) || 0),
       pick(row.senderAccount, 18),
